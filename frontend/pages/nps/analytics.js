@@ -12,15 +12,7 @@ import {
   Download,
   ChevronDown,
   Search,
-  ListFilter,
-  Sparkles,
-  AlertTriangle,
-  ThumbsUp,
-  ThumbsDown,
-  Meh,
-  RefreshCw,
-  Info,
-  ArrowUpRight,
+  Upload,
 } from "lucide-react";
 import {
   ResponsiveContainer,
@@ -290,6 +282,8 @@ export default function NPSAnalyticsPage() {
 
   const [responseSearch, setResponseSearch] = useState("");
   const [responsePage, setResponsePage] = useState(1);
+  const [importingResponses, setImportingResponses] = useState(false);
+  const [importResult, setImportResult] = useState(null);
   const responsePageSize = 10;
 
   useEffect(() => {
@@ -332,7 +326,49 @@ export default function NPSAnalyticsPage() {
     setDraft({ course_name: "", mentor_name: "", dateRangeDays: 90, segment: "" });
   };
 
-  // ---- Date-range + segment filtering (client-side; course/mentor already server-filtered) ----
+  const importResponses = async (file) => {
+    if (!file) return;
+    setImportingResponses(true);
+    setImportResult(null);
+    try {
+      const body = new FormData();
+      body.append("file", file);
+      const res = await fetch(`${API}/nps/import`, { method: "POST", body });
+      const data = await res.json();
+      setImportResult(data);
+      if (data.success) {
+        loadResponses();
+        fetch(`${API}/nps`).then((r) => r.json()).then((all) => {
+          if (Array.isArray(all)) {
+            setFilterOptions((prev) => ({
+              ...prev,
+              course_name: unique(all.map((r) => r.course_name)),
+            }));
+          }
+        }).catch(() => {});
+      }
+    } catch (error) {
+      setImportResult({ success: false, message: "Unable to import the file. Please try again." });
+    } finally {
+      setImportingResponses(false);
+    }
+  };
+
+  const trendRangeDaysOptions = useMemo(() => {
+    const opts = [];
+    for (let d of [7, 30, 90, 180, 365]) {
+      opts.push({ value: d, label: TREND_RANGE_LABELS[d] });
+    }
+    return opts;
+  }, []);
+  const expTrendRangeDaysOptions = useMemo(() => {
+    const opts = [];
+    for (let d of [7, 30, 90, 180]) {
+      opts.push({ value: d, label: TREND_RANGE_LABELS[d] });
+    }
+    return opts;
+  }, []);
+
   const { current, previous } = useMemo(() => {
     if (!allResponses) return { current: [], previous: [] };
     const now2 = Date.now();
@@ -653,6 +689,10 @@ export default function NPSAnalyticsPage() {
               </div>
               <button className="btn-apply" onClick={applyFilters} disabled={!draftDirty}>Apply Filter</button>
               <button className="btn-reset" onClick={resetFilters}><RefreshCw size={13} strokeWidth={2.3} /> Reset Filters</button>
+              <label className="btn-import" style={{ cursor: importingResponses ? "wait" : "pointer", opacity: importingResponses ? 0.7 : 1 }}>
+                <Upload size={14} strokeWidth={2.3} /> {importingResponses ? "Importing…" : "Import Responses"}
+                <input type="file" accept=".csv,.xlsx,.xls" disabled={importingResponses} onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; importResponses(file); }} />
+              </label>
               <div className="export-wrap">
                 <button
                   className="btn-export-main"
@@ -667,6 +707,17 @@ export default function NPSAnalyticsPage() {
               </div>
             </div>
           </div>
+
+          {importResult && (
+            <div className={importResult.success ? "import-success-banner" : "error-banner"}>
+              {importResult.success ? <Info size={16} strokeWidth={2.2} /> : <AlertTriangle size={16} strokeWidth={2.2} />}
+              <span>
+                {importResult.message}
+                {importResult.success && ` ${importResult.imported || 0} imported, ${importResult.duplicate || 0} duplicates, ${importResult.skipped || 0} skipped.`}
+              </span>
+              <button className="btn-retry" onClick={() => setImportResult(null)}>Dismiss</button>
+            </div>
+          )}
 
           {loadError && (
             <div className="error-banner">
@@ -965,7 +1016,6 @@ export default function NPSAnalyticsPage() {
                           </Pie>
                         </PieChart>
                       </ResponsiveContainer>
-                      <div className="nps-center" style={{ fontSize: "16px" }}>{feedbackSentiment.total}<br /><span>Feedback</span></div>
                     </div>
                     <div className="table-wrap" style={{ flex: 1 }}>
                       <table className="mini-table">
@@ -1147,7 +1197,7 @@ export default function NPSAnalyticsPage() {
           .page-hero-eyebrow {
             display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
             color: #fbbf24; background: rgba(251, 191, 36, 0.12); border: 1px solid rgba(251, 191, 36, 0.3);
-            padding: 5px 10px; border-radius: 999px; margin-bottom: 10px;
+            padding: 5px 10px; border-radius: 999px; margin-bottom:  10px;
           }
           :global(.page-hero-title) { font-family: "Playfair Display", Georgia, serif; font-size: 26px; font-weight: 800; color: #f8fafc; margin: 0 0 6px; }
           .page-hero-subtitle { color: #94a3b8; font-size: 13.5px; margin: 0; max-width: 480px; }
@@ -1181,10 +1231,12 @@ export default function NPSAnalyticsPage() {
           .btn-apply:disabled { opacity: 0.5; cursor: not-allowed; }
           .btn-reset:hover { background: #e2e8f0; }
           .export-wrap { position: relative; margin-left: auto; }
+          .btn-import { display: inline-flex; align-items: center; gap: 6px; background: #eff6ff; border: 1px solid #bfdbfe; color: #1d4ed8; border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: 800; }
+          .btn-import input { display: none; }
+          .btn-import:hover { background: #dbeafe; }
+          .import-success-banner { display: flex; align-items: center; gap: 10px; background: #f0fdf4; border: 1px solid #bbf7d0; color: #166534; padding: 10px 14px; border-radius: 10px; margin-bottom: 14px; font-size: 12.5px; font-weight: 600; }
+          .import-success-banner span { flex: 1; }
           .btn-export-main { background: linear-gradient(120deg, #f59e0b, #fbbf24); color: #0f172a; border: none; border-radius: 8px; padding: 8px 14px; font-weight: 800; font-size: 12.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
-          .export-menu { background: #fff; border-radius: 10px; box-shadow: 0 16px 30px -14px rgba(0,0,0,0.35); padding: 6px; min-width: 190px; z-index: 30; }
-          :global(.export-item) { display: block; padding: 9px 10px; font-size: 13px; font-weight: 600; color: #1e293b; text-decoration: none; border-radius: 7px; }
-          :global(.export-item:hover) { background: #f1f5f9; }
 
           .error-banner { display: flex; align-items: center; gap: 10px; background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; padding: 10px 14px; border-radius: 10px; margin-bottom: 14px; font-size: 12.5px; font-weight: 600; }
           .error-banner span { flex: 1; }

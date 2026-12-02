@@ -7,9 +7,9 @@ import uuid
 import pandas as pd
 from datetime import datetime, timedelta
 from dateutil import parser as date_parser
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
-from fastapi import FastAPI, Depends, Form, File, UploadFile
+from fastapi import FastAPI, Depends, Form, File, UploadFile, HTTPException
 from typing import Optional, Union
 from pydantic import BaseModel, field_validator
 from duration_utils import (
@@ -2243,6 +2243,7 @@ def mark_invoice_paid(invoice_id: int, payment: InvoicePaymentUpdate | None = No
     db = SessionLocal()
 
     invoice = db.query(Invoice).filter(
+
         Invoice.id == invoice_id
     ).first()
 
@@ -2341,9 +2342,195 @@ def delete_invoice(invoice_id: int):
 # NPS FEEDBACK
 # ==========================================================
 
+@app.post("/nps/import")
+async def import_nps_responses(file: UploadFile = File(...)):
+    """Import NPS responses from CSV or XLSX with flexible, case-insensitive headers."""
+    filename = (file.filename or "").lower()
+    if not (filename.endswith(".csv") or filename.endswith(".xlsx") or filename.endswith(".xls")):
+        return {"success": False, "message": "Please upload a CSV, XLSX, or XLS file."}
+
+    try:
+        content = await file.read()
+        if not content:
+            return {"success": False, "message": "The uploaded file is empty."}
+
+        if filename.endswith(".csv"):
+            df = pd.read_csv(io.BytesIO(content))
+        else:
+            df = pd.read_excel(io.BytesIO(content))
+
+        if df.empty:
+            return {"success": False, "message": "No response rows were found in the file."}
+
+        aliases = {
+            "learner_name": ["learner name", "learner", "name", "student name", "participant name"],
+            "learner_email": ["learner email", "email", "email address", "learner_email", "participant email"],
+            "mobile_number": ["mobile", "mobile number", "phone", "phone number", "contact number", "mobile_number"],
+            "course_name": ["course", "course name", "program", "course_name"],
+            "batch_name": ["batch", "batch name", "cohort", "batch_name"],
+            "mentor_name": ["mentor", "mentor name", "instructor", "trainer", "mentor_name"],
+            "instructor_rating": ["teaching", "teaching rating", "instructor rating", "instructor_rating"],
+            "doubt_rating": ["doubt", "doubt rating", "doubt resolution", "doubt_rating"],
+            "website_rating": ["lms", "website", "lms rating", "website rating", "website_rating"],
+            "nps_score": ["nps", "nps score", "recommendation score", "nps_score"],
+            "feedback": ["feedback", "comment", "comments", "response", "reason"],
+            "created_at": ["date", "submitted", "submission date", "created at", "created_at", "timestamp"],
+        }
+
+        normalized_headers = {
+            re.sub(r"[^a-zA-Z0-9]+", " ", str(column)).strip().lower(): column
+            for column in df.columns
+        }
+
+        def source_for(field):
+            for alias in aliases[field]:
+                key = re.sub(r"[^a-zA-Z0-9]+", " ", alias).strip().lower()
+                if key in normalized_headers:
+                    return normalized_headers[key]
+            return None
+
+        sources = {field: source_for(field) for field in aliases}
+
+        def clean_text(value, fallback=""):
+            if value is None or pd.isna(value):
+                return fallback
+            text = str(value).strip()
+            return text if text else fallback
+
+        def parse_rating(value, maximum=5):
+            if value is None or pd.isna(value):
+                return None
+            try:
+                rating = float(value)
+            except (TypeError, ValueError):
+                return None
+            if rating < 1 or rating > maximum:
+                return None
+            return int(round(rating))
+
+        def parse_nps(value):
+            if value is None or pd.isna(value):
+                return None
+            try:
+                rating = float(value)
+            except (TypeError, ValueError):
+                return None
+            if rating < 0 or rating > 10:
+                return None
+            return int(round(rating))
+
+        db = SessionLocal()
+        imported = 0
+        skipped = 0
+        duplicate = 0
+        errors = []
+        seen = set()
+
+        try:
+            for index, row in df.iterrows():
+                row_number = int(index) + 2
+
+                def val(field):
+                    source = sources[field]
+                    return row[source] if source is not None else None
+
+                learner_name = clean_text(val("learner_name"), f"Learner {row_number - 1}")
+                learner_email = clean_text(val("learner_email"), "").lower()
+                mobile_raw = clean_text(val("mobile_number"), "")
+                mobile_number = re.sub(r"[^0-9]", "", mobile_raw)
+
+                course_name = clean_text(val("course_name"), "Unknown Course")
+                batch_name = clean_text(val("batch_name"), course_name)
+                mentor_name = clean_text(val("mentor_name"), "Unknown Mentor")
+
+                instructor_rating = parse_rating(val("instructor_rating"))
+                doubt_rating = parse_rating(val("doubt_rating"))
+                website_rating = parse_rating(val("website_rating"))
+                nps_score = parse_nps(val("nps_score"))
+
+                if nps_score is None:
+                    skipped += 1
+                    errors.append(f"Row {row_number}: invalid or missing NPS score")
+                    continue
+
+                ratings_missing = [
+                    label for label, rating in (
+                        ("Teaching", instructor_rating),
+                        ("Doubt Resolution", doubt_rating),
+                        ("LMS", website_rating),
+                    ) if rating is None
+                ]
+                if ratings_missing:
+                    skipped += 1
+                    errors.append(f"Row {row_number}: invalid ratings for {', '.join(ratings_missing)}")
+                    continue
+
+                if not learner_email:
+                    learner_email = f"missing-{row_number}@nps-import.local"
+                if not mobile_number:
+                    mobile_number = f"IMP{row_number:010d}"[-15:].replace("I", "9")
+
+                identity = (learner_email, mobile_number)
+                if identity in seen:
+                    duplicate += 1
+                    continue
+
+                seen.add(identity)
+
+                existing = db.query(NPSFeedback).filter(
+                    (func.lower(NPSFeedback.learner_email) == learner_email) |
+                    (NPSFeedback.mobile_number == mobile_number)
+                ).first()
+                if existing:
+                    duplicate += 1
+                    continue
+
+                created_at = datetime.utcnow()
+                date_source = sources["created_at"]
+                if date_source is not None:
+                    try:
+                        parsed = pd.to_datetime(row[date_source], errors="coerce")
+                        if not pd.isna(parsed):
+                            created_at = parsed.to_pydatetime()
+                            if created_at.tzinfo is not None:
+                                created_at = created_at.replace(tzinfo=None)
+                    except Exception:
+                        pass
+
+                db.add(NPSFeedback(
+                    learner_name=learner_name,
+                    learner_email=learner_email,
+                    mobile_number=mobile_number,
+                    course_name=course_name,
+                    batch_name=batch_name,
+                    mentor_name=mentor_name,
+                    instructor_rating=instructor_rating,
+                    doubt_rating=doubt_rating,
+                    website_rating=website_rating,
+                    nps_score=nps_score,
+                    feedback=clean_text(val("feedback"), "") or None,
+                    created_at=created_at,
+                ))
+                imported += 1
+
+            db.commit()
+        finally:
+            db.close()
+
+        return {
+            "success": True,
+            "message": f"Imported {imported} NPS response(s).",
+            "imported": imported,
+            "duplicate": duplicate,
+            "skipped": skipped,
+            "errors": errors[:25],
+        }
+    except Exception as exc:
+        return {"success": False, "message": f"Could not import this file: {exc}"}
+
+
 @app.post("/nps")
 def create_nps(data: NPSCreate):
-
     db = SessionLocal()
 
     try:
@@ -3298,15 +3485,14 @@ def batch_health_chart():
 @app.get("/executive-summary")
 def executive_summary(
     course_name: Optional[str] = None,
+    batch_name: Optional[str] = None,
     mentor_name: Optional[str] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
 ):
-
     db = SessionLocal()
 
     try:
-
         # Projects (not yet tracked per-course; shown as an overall figure)
         total_projects = 12
 
@@ -3587,6 +3773,7 @@ def _gather_analytics_data(db, batch_name=None, mentor_name=None, session_type=N
     batch_avg_rating = avg([b["rating"] for b in batch_stats])
     batch_avg_completion = avg([b["completion"] for b in batch_stats])
     health_counts = {"Healthy": 0, "At Risk": 0, "Not Enough Data": 0}
+
     for b in batch_stats:
         health_counts[b["health"]] += 1
 
@@ -3769,7 +3956,7 @@ def export_analytics_report(
 
     try:
         data = _gather_analytics_data(db, batch_name, mentor_name, session_type, date_from, date_to, course_name)
-        filter_desc = _filter_description(batch_name, mentor_name, session_type, date_from, date_to, course_name)
+        filter_desc = _filter_description(batch_name, mentor_name, session_type, date_from, date_to, classification, risk)
 
         pdf_path = generate_analytics_report(data, filter_desc)
 
@@ -3781,2332 +3968,6 @@ def export_analytics_report(
 
     finally:
         db.close()
-
-
-from sqlalchemy import func
-from models.zoom_analytics import ZoomAnalytics
-from models.webinar_participant import WebinarParticipant
-import webinar_operations as webinar_ops
-from models.webinar_registration import WebinarRegistration
-
-
-def compute_webinar_health_status(health_score: float) -> str:
-    if health_score >= 85:
-        return "Excellent"
-    if health_score >= 70:
-        return "Good"
-    if health_score >= 50:
-        return "Needs Improvement"
-    return "Poor"
-
-
-def apply_zoom_analytics_fields(record: ZoomAnalytics, data: ZoomAnalyticsCreate):
-    for field, value in data.dict().items():
-        setattr(record, field, value)
-
-    record.no_show_learners = max(data.registered_learners - data.attended_learners, 0)
-    record.attendance_rate = (
-        round(data.attended_learners / data.registered_learners * 100, 1)
-        if data.registered_learners else 0
-    )
-    record.no_show_rate = (
-        round(record.no_show_learners / data.registered_learners * 100, 1)
-        if data.registered_learners else 0
-    )
-
-
-# ==========================================================
-# Webinar Report Data Entry (CRUD)
-# ==========================================================
-
-@app.post("/zoom-analytics")
-def create_zoom_analytics(data: ZoomAnalyticsCreate, db: Session = Depends(get_db)):
-
-    record = ZoomAnalytics()
-    apply_zoom_analytics_fields(record, data)
-    record.created_at = datetime.now().isoformat()
-
-    db.add(record)
-    db.commit()
-    db.refresh(record)
-
-    return {"message": "Webinar Report Saved Successfully", "id": record.id}
-
-
-@app.get("/zoom-analytics")
-def list_zoom_analytics(db: Session = Depends(get_db)):
-    return db.query(ZoomAnalytics).all()
-
-
-@app.put("/zoom-analytics/{record_id}")
-def update_zoom_analytics(record_id: int, data: ZoomAnalyticsCreate, db: Session = Depends(get_db)):
-
-    record = db.query(ZoomAnalytics).filter(ZoomAnalytics.id == record_id).first()
-
-    if not record:
-        return {"message": "Webinar Report Not Found"}
-
-    apply_zoom_analytics_fields(record, data)
-
-    db.commit()
-
-    return {"message": "Webinar Report Updated Successfully"}
-
-
-@app.delete("/zoom-analytics/{record_id}")
-def delete_zoom_analytics(record_id: int, db: Session = Depends(get_db)):
-
-    record = db.query(ZoomAnalytics).filter(ZoomAnalytics.id == record_id).first()
-
-    if record:
-        db.delete(record)
-        db.commit()
-
-    return {"message": "Webinar Report Deleted Successfully"}
-
-
-# ==========================================================
-# Webinar List API (Dropdown)
-# ==========================================================
-
-@app.get("/webinars")
-def webinars(db: Session = Depends(get_db), stats: bool = False):
-
-    # stats=true powers the Webinar List table (registration/attendance/
-    # leads/payout columns). Default (false) is the original thin dropdown
-    # projection zoom-analytics.js already relies on — unchanged.
-    if stats:
-        return webinar_ops.list_webinars_with_stats(db)
-
-    data = db.query(ZoomAnalytics).all()
-
-    return [
-        {
-            "session_id": row.session_id,
-            "title": row.webinar_title,
-            "mentor": row.mentor_name,
-            "date": row.session_date,
-            "batch": row.batch_name,
-            "course": row.course_name,
-        }
-        for row in data
-    ]
-
-
-# ==========================================================
-# Zoom Summary
-# ==========================================================
-
-def _zoom_filtered(query, date=None, mentor=None, title=None):
-    """Optional dashboard filters shared by the zoom summary / trend / poll
-    endpoints. With no arguments the query is returned untouched, so existing
-    callers keep getting all-time data."""
-    if date:
-        query = query.filter(ZoomAnalytics.session_date == date)
-    if mentor:
-        query = query.filter(ZoomAnalytics.mentor_name == mentor)
-    if title is not None and title != "":
-        query = query.filter(ZoomAnalytics.webinar_title == title)
-    return query
-
-
-@app.get("/zoom-summary")
-def zoom_summary(date: Optional[str] = None, mentor: Optional[str] = None, title: Optional[str] = None, db: Session = Depends(get_db)):
-
-    row = _zoom_filtered(db.query(
-        func.count(ZoomAnalytics.id),
-        func.sum(ZoomAnalytics.registered_learners),
-        func.sum(ZoomAnalytics.attended_learners),
-        func.avg(ZoomAnalytics.attendance_rate),
-        func.avg(ZoomAnalytics.average_watch_time),
-        func.avg(ZoomAnalytics.engagement_score),
-        func.avg(ZoomAnalytics.session_rating),
-        func.sum(ZoomAnalytics.recording_views),
-        func.avg(ZoomAnalytics.poll_response_rate),
-        func.avg(ZoomAnalytics.webinar_health_score),
-    ), date, mentor, title).one()
-
-    (
-        total_webinars,
-        registered,
-        attended,
-        attendance_rate,
-        average_watch_time,
-        engagement_score,
-        session_rating,
-        recording_views,
-        poll_response_rate,
-        webinar_health_score,
-    ) = row
-
-    return {
-        "total_webinars": total_webinars or 0,
-        "registered_learners": registered or 0,
-        "attended_learners": attended or 0,
-        "attendance_rate": round(attendance_rate or 0, 1),
-        "average_watch_time": round(average_watch_time or 0, 1),
-        "engagement_score": round(engagement_score or 0, 1),
-        "session_rating": round(session_rating or 0, 1),
-        "recording_views": recording_views or 0,
-        "poll_response_rate": round(poll_response_rate or 0, 1),
-        "webinar_health_score": round(webinar_health_score or 0, 1),
-        "webinar_health_status": compute_webinar_health_status(webinar_health_score or 0),
-    }
-
-
-# ==========================================================
-# Attendance Trend
-# ==========================================================
-
-@app.get("/zoom-attendance-trend")
-def zoom_attendance_trend(date: Optional[str] = None, mentor: Optional[str] = None, title: Optional[str] = None, db: Session = Depends(get_db)):
-
-    data = _zoom_filtered(db.query(
-        ZoomAnalytics.webinar_title,
-        ZoomAnalytics.attendance_rate,
-        ZoomAnalytics.registered_learners,
-        ZoomAnalytics.attended_learners,
-        ZoomAnalytics.session_date,
-        ZoomAnalytics.mentor_name,
-    ), date, mentor, title).all()
-
-    return [
-        {
-            "meeting": row.webinar_title,
-            "attendance": row.attendance_rate,
-            "registered": row.registered_learners or 0,
-            "attended": row.attended_learners or 0,
-            "date": row.session_date,
-            "mentor": row.mentor_name,
-        }
-        for row in data
-    ]
-
-
-# ==========================================================
-# Chat Analytics
-# ==========================================================
-
-@app.get("/zoom-chat-analytics")
-def zoom_chat_analytics(db: Session = Depends(get_db)):
-
-    data = db.query(
-        ZoomAnalytics.webinar_title,
-        ZoomAnalytics.total_chat_messages,
-        ZoomAnalytics.questions_asked,
-        ZoomAnalytics.raised_hands
-    ).all()
-
-    return [
-        {
-            "meeting": row.webinar_title,
-            "messages": row.total_chat_messages,
-            "questions": row.questions_asked,
-            "raised_hands": row.raised_hands,
-        }
-        for row in data
-    ]
-
-
-# ==========================================================
-# Poll Analytics
-# ==========================================================
-
-@app.get("/zoom-poll-analytics")
-def zoom_poll_analytics(date: Optional[str] = None, mentor: Optional[str] = None, title: Optional[str] = None, db: Session = Depends(get_db)):
-
-    data = _zoom_filtered(db.query(
-        ZoomAnalytics.webinar_title,
-        ZoomAnalytics.polls_conducted,
-        ZoomAnalytics.poll_responses,
-        ZoomAnalytics.poll_response_rate,
-        ZoomAnalytics.poll_average_rating,
-    ), date, mentor, title).all()
-
-    return [
-        {
-            "meeting": row.webinar_title,
-            "polls": row.polls_conducted,
-            "responses": row.poll_responses,
-            "response_rate": row.poll_response_rate,
-            "rating": row.poll_average_rating,
-        }
-        for row in data
-    ]
-
-
-@app.get("/webinar-analytics/export-excel")
-def webinar_analytics_export_excel(date: Optional[str] = None, mentor: Optional[str] = None, title: Optional[str] = None, db: Session = Depends(get_db)):
-    """Excel version of the Webinar Analytics dashboard, honouring the same
-    Date / Mentor / Webinar filters as the on-screen KPIs and charts."""
-    rows = _zoom_filtered(db.query(ZoomAnalytics), date, mentor, title).order_by(ZoomAnalytics.session_date).all()
-
-    def avg(values):
-        vals = [v for v in values if v is not None]
-        return round(sum(vals) / len(vals), 1) if vals else 0
-
-    health = avg([r.webinar_health_score for r in rows])
-    summary_rows = [
-        {"Metric": "Total Webinars", "Value": len(rows)},
-        {"Metric": "Registered Learners", "Value": sum(r.registered_learners or 0 for r in rows)},
-        {"Metric": "Attended Learners", "Value": sum(r.attended_learners or 0 for r in rows)},
-        {"Metric": "Attendance Rate %", "Value": avg([r.attendance_rate for r in rows])},
-        {"Metric": "Poll Response Rate %", "Value": avg([r.poll_response_rate for r in rows])},
-        {"Metric": "Session Rating", "Value": avg([r.session_rating for r in rows])},
-        {"Metric": "Health Score", "Value": health},
-        {"Metric": "Health Status", "Value": compute_webinar_health_status(health)},
-    ]
-    filter_rows = [
-        {"Filter": "Date", "Value": date or "All Dates"},
-        {"Filter": "Mentor", "Value": mentor or "All Mentors"},
-        {"Filter": "Webinar", "Value": title if title else "All Webinars"},
-        {"Filter": "Generated", "Value": datetime.now().strftime("%d %b %Y %H:%M")},
-    ]
-    attendance_rows = [{
-        "Webinar": r.webinar_title, "Mentor": r.mentor_name, "Date": r.session_date,
-        "Registered": r.registered_learners or 0, "Attended": r.attended_learners or 0,
-        "Attendance %": r.attendance_rate, "No Shows": r.no_show_learners,
-    } for r in rows]
-    poll_rows = [{
-        "Webinar": r.webinar_title, "Polls Conducted": r.polls_conducted, "Poll Responses": r.poll_responses,
-        "Response Rate %": r.poll_response_rate, "Average Rating": r.poll_average_rating,
-        "Highest Rated Poll": r.highest_rated_poll,
-    } for r in rows]
-    health_rows = [{
-        "Webinar": r.webinar_title, "Engagement Score": r.engagement_score, "Session Rating": r.session_rating,
-        "Health Score": r.webinar_health_score, "Health Status": compute_webinar_health_status(r.webinar_health_score or 0),
-    } for r in rows]
-
-    file_name = f"Webinar_Analytics_{datetime.utcnow().strftime('%Y-%m-%d')}.xlsx"
-
-    from openpyxl.styles import Font, PatternFill
-    from openpyxl.utils import get_column_letter
-
-    with pd.ExcelWriter(file_name, engine="openpyxl") as writer:
-        for sheet_name, sheet_rows in [
-            ("Filters Applied", filter_rows), ("Summary", summary_rows), ("Attendance", attendance_rows),
-            ("Polls", poll_rows), ("Health", health_rows),
-        ]:
-            df = pd.DataFrame(sheet_rows) if sheet_rows else pd.DataFrame({"Info": ["No data for the selected filters."]})
-            df.to_excel(writer, sheet_name=sheet_name, index=False)
-            ws = writer.sheets[sheet_name]
-            for cell in ws[1]:
-                cell.fill = PatternFill("solid", fgColor="0B1220")
-                cell.font = Font(bold=True, color="F5A623")
-            ws.freeze_panes = "A2"
-            for idx, col in enumerate(df.columns, start=1):
-                longest = max([len(str(col))] + [len(str(v)) for v in df[col].tolist()])
-                ws.column_dimensions[get_column_letter(idx)].width = min(max(longest + 3, 12), 60)
-
-    return FileResponse(file_name, filename=file_name, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-
-
-@app.get("/webinar-report/{session_id}")
-def webinar_report(session_id: int, db: Session = Depends(get_db)):
-
-    webinar = (
-        db.query(ZoomAnalytics)
-        .filter(ZoomAnalytics.session_id == session_id)
-        .first()
-    )
-
-    if webinar is None:
-        return {"message": "Webinar not found"}
-
-    return {
-    # Webinar Information
-    "session_id": webinar.session_id,
-    "title": webinar.webinar_title,
-    "project": webinar.project_name,
-    "course": webinar.course_name,
-    "batch": webinar.batch_name,
-    "mentor": webinar.mentor_name,
-    "mentor_email": webinar.mentor_email,
-    "date": webinar.session_date,
-    "time": webinar.session_time,
-    "duration": webinar.duration,
-    "platform": webinar.platform,
-    "status": webinar.webinar_status,
-
-    # Attendance
-    "registered_learners": webinar.registered_learners,
-    "attended_learners": webinar.attended_learners,
-    "attendance_rate": webinar.attendance_rate,
-    "no_show_learners": webinar.no_show_learners,
-    "no_show_rate": webinar.no_show_rate,
-    "peak_concurrent_users": webinar.peak_concurrent_users,
-
-    # Watch Time
-    "average_watch_time": webinar.average_watch_time,
-    "late_joiners": webinar.late_joiners,
-    "early_exit_learners": webinar.early_exit_learners,
-
-    # Chat
-    "total_chat_messages": webinar.total_chat_messages,
-    "learner_messages": webinar.learner_messages,
-    "mentor_messages": webinar.mentor_messages,
-    "questions_asked": webinar.questions_asked,
-    "raised_hands": webinar.raised_hands,
-    "emoji_reactions": webinar.emoji_reactions,
-
-    # Q&A
-    "questions_answered": webinar.questions_answered,
-    "average_response_time": webinar.average_response_time,
-    "resolved_questions": webinar.resolved_questions,
-    "open_questions": webinar.open_questions,
-
-    # Poll
-    "polls_conducted": webinar.polls_conducted,
-    "poll_responses": webinar.poll_responses,
-    "poll_response_rate": webinar.poll_response_rate,
-    "poll_average_rating": webinar.poll_average_rating,
-    "highest_rated_poll": webinar.highest_rated_poll,
-
-    # Feedback
-    "feedback_submitted": webinar.feedback_submitted,
-    "session_rating": webinar.session_rating,
-    "mentor_rating": webinar.mentor_rating,
-    "content_rating": webinar.content_rating,
-    "audio_quality_rating": webinar.audio_quality_rating,
-    "video_quality_rating": webinar.video_quality_rating,
-
-    # Speaking
-    "mentor_speaking_minutes": webinar.mentor_speaking_minutes,
-    "learner_speaking_minutes": webinar.learner_speaking_minutes,
-    "qa_duration": webinar.qa_duration,
-    "discussion_duration": webinar.discussion_duration,
-
-    # Recording
-    "recording_available": webinar.recording_available,
-    "recording_views": webinar.recording_views,
-    "average_recording_watch_time": webinar.average_recording_watch_time,
-    "recording_completion_rate": webinar.recording_completion_rate,
-
-    # AI / Health
-    "engagement_score": webinar.engagement_score,
-    "webinar_health_score": webinar.webinar_health_score,
-    "webinar_health_status": compute_webinar_health_status(webinar.webinar_health_score or 0),
-    "learner_satisfaction": webinar.learner_satisfaction,
-
-    # Derived Metrics
-    "dropout_rate": round((webinar.early_exit_learners / webinar.attended_learners * 100), 1)
-        if webinar.attended_learners else 0,
-    "qa_resolution_rate": round((webinar.resolved_questions / webinar.questions_asked * 100), 1)
-        if webinar.questions_asked else 0,
-
-    "remarks": webinar.remarks,
-}
-
-
-# ==========================================================
-# Webinar Registrations (List of Registered Learners)
-# ==========================================================
-
-@app.get("/webinar-registrations/{session_id}")
-def webinar_registrations(session_id: int, db: Session = Depends(get_db)):
-
-    registrations = (
-        db.query(WebinarRegistration)
-        .filter(WebinarRegistration.session_id == session_id)
-        .all()
-    )
-
-    return [
-        {
-            "id": r.id,
-            "learner_name": r.learner_name,
-            "learner_email": r.learner_email,
-            "phone": r.phone,
-            "registered_at": r.registered_at,
-            "attended": r.attended,
-            "join_time": r.join_time,
-            "leave_time": r.leave_time,
-            "attendance_duration_minutes": r.attendance_duration_minutes,
-        }
-        for r in registrations
-    ]
-
-
-@app.delete("/webinar-registrations/{session_id}")
-def delete_webinar_registrations(session_id: int, db: Session = Depends(get_db)):
-
-    deleted = (
-        db.query(WebinarRegistration)
-        .filter(WebinarRegistration.session_id == session_id)
-        .delete()
-    )
-    db.commit()
-
-    return {"message": f"Deleted {deleted} registration(s) for this webinar.", "deleted": deleted}
-
-
-@app.delete("/webinar-registrations/{session_id}/attendance")
-def delete_webinar_attendance(session_id: int, db: Session = Depends(get_db)):
-    """Clears attendance data (join/leave/duration/attended) from every
-    learner in this webinar without deleting the learners themselves — used
-    to undo a bad Attendance import while keeping the registration list."""
-
-    registrations = (
-        db.query(WebinarRegistration)
-        .filter(WebinarRegistration.session_id == session_id)
-        .all()
-    )
-
-    for r in registrations:
-        r.attended = False
-        r.join_time = None
-        r.leave_time = None
-        r.attendance_duration_minutes = 0
-
-    db.commit()
-
-    return {
-        "message": f"Cleared attendance data for {len(registrations)} learner(s).",
-        "cleared": len(registrations),
-    }
-
-
-# Zoom export column headers vary by report type (Registration report vs
-# Attendee/Attendance report) and by Zoom account settings, so we normalize
-# headers and match against every alias we've seen rather than one fixed name.
-ZOOM_COLUMN_ALIASES = {
-    "learner_name": ["name", "name_original_name", "user_name_original_name", "attendee_name", "full_name", "user_name"],
-    "first_name": ["first_name"],
-    "last_name": ["last_name"],
-    "learner_email": ["email", "user_email", "email_address"],
-    "phone": ["phone", "phone_number"],
-    "registered_at": ["registration_time", "approval_time", "registered_at", "date"],
-    "join_time": ["join_time", "join_time1"],
-    "leave_time": ["leave_time", "leave_time1"],
-    "duration": ["duration_minutes", "duration_min", "duration", "time_in_session_minutes"],
-    "approval_status": ["approval_status", "status"],
-    "attended_flag": ["attended", "attended_session"],
-}
-
-# Zoom's Registration Report leads with a one-row "meeting summary" table
-# (Topic, ID, Scheduled Time, Duration, # Registrants, # Cancelled/Approved/
-# Denied registrants) before the real "Attendee Details" table. It's useful
-# on its own — it gives an authoritative registered-learner count straight
-# from Zoom — so we pull it out separately from the learner rows.
-ZOOM_SUMMARY_ALIASES = {
-    "topic": ["topic"],
-    "meeting_id": ["id", "webinar_id"],
-    "scheduled_time": ["scheduled_time"],
-    "duration_minutes": ["duration_minutes", "actual_duration_minutes"],
-    "total_registrants": ["registrants", "registered"],
-    "cancelled_registrants": ["cancelled_registrants"],
-    "approved_registrants": ["approved_registrants"],
-    "denied_registrants": ["denied_registrants"],
-    "total_participants": ["participants", "unique_viewers"],
-}
-
-APPROVED_STATUSES = {"approved", "", "nan", "none"}
-
-# Zoom writes these as literal cell text for "no value" depending on report
-# type — treat them all as empty so they never get stored or misread as real
-# data (e.g. a literal "--" in a Join Time column must not count as attended).
-EMPTY_CELL_VALUES = {"", "nan", "none", "--", "-"}
-
-
-def clean_cell(value) -> str:
-    text = str(value).strip() if value is not None else ""
-    return "" if text.lower() in EMPTY_CELL_VALUES else text
-
-
-def normalize_header(col) -> str:
-    col = str(col).strip().lower()
-    col = re.sub(r"[^a-z0-9]+", "_", col)
-    return col.strip("_")
-
-
-def find_header_row(raw_rows, max_scan=15):
-    # Zoom labels the real per-learner table "Attendee Details" across every
-    # report type (Registration, Attendance, Attendee). A fuller "Attendee
-    # Report" export also has "Host Details" / "Panelist Details" sections
-    # ABOVE it whose headers also happen to contain "Email" — scanning for
-    # the first email-looking header would grab one of those instead and
-    # silently drop the real attendee rows, so the section marker takes
-    # priority whenever it's present.
-    for i, row in enumerate(raw_rows):
-        cells = [normalize_header(c) for c in row]
-        if len(cells) <= 2 and any(c == "attendee_details" for c in cells):
-            return i + 1
-
-    for i, row in enumerate(raw_rows[:max_scan]):
-        cells = [normalize_header(c) for c in row]
-        if any(c in ZOOM_COLUMN_ALIASES["learner_email"] for c in cells):
-            return i
-    return 0
-
-
-def extract_meeting_summary(raw_rows, max_scan=15):
-    for i, row in enumerate(raw_rows[:max_scan]):
-        cells = [normalize_header(c) for c in row]
-        if "topic" in cells and ({"registrants", "registered", "participants", "unique_viewers"} & set(cells)) and i + 1 < len(raw_rows):
-            data_row = raw_rows[i + 1]
-            summary = {}
-            for field, aliases in ZOOM_SUMMARY_ALIASES.items():
-                for alias in aliases:
-                    if alias in cells:
-                        idx = cells.index(alias)
-                        if idx < len(data_row):
-                            summary[field] = data_row[idx]
-                        break
-            return summary or None
-    return None
-
-
-def decode_csv_bytes(contents: bytes) -> str:
-    for encoding in ("utf-8-sig", "utf-8", "latin-1"):
-        try:
-            return contents.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return contents.decode("utf-8", errors="ignore")
-
-
-def read_import_table(contents: bytes, filename: str):
-    """Returns (DataFrame of learner rows, meeting summary dict or None)."""
-    is_csv = (filename or "").lower().endswith(".csv")
-
-    if is_csv:
-        text = decode_csv_bytes(contents)
-
-        # Zoom's CSV exports open with a few metadata rows (report title,
-        # topic, meeting ID, ...) that don't have the same column count as
-        # the actual table further down, AND — in the fuller "Attendee
-        # Report" export — many data rows themselves have a stray trailing
-        # comma (an extra empty field) that others in the same table don't.
-        # pandas' CSV readers lock the column count to one row and choke or
-        # silently misalign on both, so we skip them entirely: read every
-        # line with csv.reader (which just returns whatever cells are on
-        # that line, ragged or not) and zip each data row against the header
-        # by position ourselves, padding short rows and dropping any cells
-        # past the header's width.
-        raw_rows = list(csv.reader(io.StringIO(text)))
-        header_row = find_header_row(raw_rows)
-        summary = extract_meeting_summary(raw_rows)
-
-        headers = [normalize_header(c) for c in raw_rows[header_row]] if header_row < len(raw_rows) else []
-        width = len(headers)
-        records = []
-        for row in raw_rows[header_row + 1:]:
-            if not any(cell.strip() for cell in row):
-                continue
-            padded = (row + [""] * width)[:width]
-            records.append(dict(zip(headers, padded)))
-
-        df = pd.DataFrame(records, columns=headers)
-        return df, summary
-
-    raw = pd.read_excel(io.BytesIO(contents), header=None, dtype=str)
-    header_row = find_header_row(raw.values.tolist())
-    summary = extract_meeting_summary(raw.values.tolist())
-    df = pd.read_excel(io.BytesIO(contents), header=header_row, dtype=str)
-    return df, summary
-
-
-def zoom_dt(value):
-    try:
-        return date_parser.parse(value)
-    except (ValueError, TypeError, OverflowError):
-        return None
-
-
-def aggregate_zoom_learners(df, allow_name_key=False):
-    """Collapses a Zoom registration/attendance table to one entry per learner
-    (unique joiner). Learners are keyed by email; with allow_name_key, rows
-    without an email (Zoom guests) are keyed by their name instead, keyed as
-    "name:<lowercased name>". Returns (aggregated, skipped, not_approved);
-    aggregated is None when no usable identity column exists. Shared by the
-    webinar and session-report imports."""
-    df.columns = [normalize_header(c) for c in df.columns]
-
-    def col_for(field):
-        for alias in ZOOM_COLUMN_ALIASES[field]:
-            if alias in df.columns:
-                return alias
-        return None
-
-    email_col = col_for("learner_email")
-    name_col = col_for("learner_name")
-    first_col = col_for("first_name")
-    last_col = col_for("last_name")
-    if not email_col and not (allow_name_key and (name_col or first_col)):
-        return None, 0, 0
-    registered_col = col_for("registered_at")
-    join_col = col_for("join_time")
-    leave_col = col_for("leave_time")
-    duration_col = col_for("duration")
-    status_col = col_for("approval_status")
-    phone_col = col_for("phone")
-    attended_col = col_for("attended_flag")
-
-    def parse_dt(value):
-        try:
-            return date_parser.parse(value)
-        except (ValueError, TypeError, OverflowError):
-            return None
-
-    # Zoom lists the same person more than once whenever they leave and
-    # rejoin (a dropped connection, switching devices, ...) — each occurrence
-    # is its own row with its own Join/Leave/Duration. We aggregate those by
-    # email before writing anything, summing the minutes attended and taking
-    # the earliest join / latest leave, instead of letting the last row seen
-    # silently overwrite the ones before it.
-    aggregated = {}
-    skipped, not_approved = 0, 0
-
-    for _, row in df.iterrows():
-        email = clean_cell(row.get(email_col)) if email_col else ""
-
-        # Only approved registrations are real registered learners for our
-        # purposes — a cancelled/denied signup shouldn't inflate the count
-        # or show up in the learner list.
-        if status_col:
-            status = clean_cell(row.get(status_col)).lower()
-            if status and status not in APPROVED_STATUSES:
-                not_approved += 1
-                continue
-
-        if name_col:
-            name = clean_cell(row.get(name_col))
-        elif first_col:
-            name = f"{clean_cell(row.get(first_col))} {clean_cell(row.get(last_col))}".strip()
-        else:
-            name = ""
-        name = " ".join(name.split())
-
-        if not email:
-            if not (allow_name_key and name):
-                skipped += 1
-                continue
-            email = f"name:{name.lower()}"  # Zoom guest: one learner per name
-
-        join_time = clean_cell(row.get(join_col)) if join_col else ""
-        leave_time = clean_cell(row.get(leave_col)) if leave_col else ""
-
-        duration_raw = row.get(duration_col) if duration_col else None
-        try:
-            duration = int(float(duration_raw)) if clean_cell(duration_raw) else 0
-        except (ValueError, TypeError):
-            duration = 0
-
-        # Some Zoom exports give Join/Leave Time but no separate Duration
-        # column — derive it ourselves so attendance length is never blank
-        # just because that one column happened to be missing.
-        if not duration and join_time and leave_time:
-            join_dt, leave_dt = parse_dt(join_time), parse_dt(leave_time)
-            if join_dt and leave_dt:
-                duration = max(int(round((leave_dt - join_dt).total_seconds() / 60)), 0)
-
-        if attended_col:
-            attended = clean_cell(row.get(attended_col)).lower() in ("yes", "true", "1")
-        else:
-            attended = bool(join_time) or duration > 0
-
-        phone = clean_cell(row.get(phone_col)).lstrip("'") if phone_col else ""
-        registered_at = clean_cell(row.get(registered_col)) if registered_col else ""
-
-        entry = aggregated.setdefault(email, {
-            "name": "", "phone": "", "registered_at": "",
-            "join_time": None, "leave_time": None, "duration": 0, "attended": False,
-        })
-        entry["name"] = entry["name"] or name  # keep the first spelling seen
-        entry["phone"] = phone or entry["phone"]
-        entry["registered_at"] = registered_at or entry["registered_at"]
-        entry["attended"] = entry["attended"] or attended
-        entry["duration"] += duration
-
-        if join_time:
-            existing_dt, new_dt = parse_dt(entry["join_time"]) if entry["join_time"] else None, parse_dt(join_time)
-            if not entry["join_time"] or (existing_dt and new_dt and new_dt < existing_dt):
-                entry["join_time"] = join_time
-        if leave_time:
-            existing_dt, new_dt = parse_dt(entry["leave_time"]) if entry["leave_time"] else None, parse_dt(leave_time)
-            if not entry["leave_time"] or (existing_dt and new_dt and new_dt > existing_dt):
-                entry["leave_time"] = leave_time
-
-    # Rejoins are summed, but overlapping rows (two devices at once) can add up
-    # to more than the learner was actually present — cap at first join .. last leave.
-    for entry in aggregated.values():
-        if entry["join_time"] and entry["leave_time"]:
-            first, last = parse_dt(entry["join_time"]), parse_dt(entry["leave_time"])
-            if first and last and last > first:
-                # round up, as Zoom does, so a full-session attendee isn't shown a minute short
-                entry["duration"] = min(entry["duration"], math.ceil((last - first).total_seconds() / 60))
-
-    return aggregated, skipped, not_approved
-
-
-@app.post("/webinar-registrations/{session_id}/import")
-async def import_webinar_registrations(session_id: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
-
-    contents = await file.read()
-
-    df, meeting_summary = read_import_table(contents, file.filename)
-
-    aggregated, skipped, not_approved = aggregate_zoom_learners(df)
-    if aggregated is None:
-        return {"message": "Could not find an email column in this file.", "imported": 0, "updated": 0}
-
-    existing = {
-        r.learner_email: r
-        for r in db.query(WebinarRegistration).filter(WebinarRegistration.session_id == session_id).all()
-    }
-
-    imported, updated = 0, 0
-
-    for email, entry in aggregated.items():
-        record = existing.get(email)
-        if record:
-            record.learner_name = entry["name"] or record.learner_name
-            if entry["phone"]:
-                record.phone = entry["phone"]
-            if entry["registered_at"]:
-                record.registered_at = entry["registered_at"]
-            if entry["join_time"]:
-                record.join_time = entry["join_time"]
-            if entry["leave_time"]:
-                record.leave_time = entry["leave_time"]
-            if entry["duration"]:
-                record.attendance_duration_minutes = entry["duration"]
-            record.attended = record.attended or entry["attended"]
-            updated += 1
-        else:
-            db.add(WebinarRegistration(
-                session_id=session_id,
-                learner_name=entry["name"] or email.split("@")[0],
-                learner_email=email,
-                phone=entry["phone"] or None,
-                registered_at=entry["registered_at"],
-                attended=entry["attended"],
-                join_time=entry["join_time"],
-                leave_time=entry["leave_time"],
-                attendance_duration_minutes=entry["duration"],
-            ))
-            imported += 1
-
-    db.commit()
-
-    message = f"Imported {imported} new, updated {updated} existing, skipped {skipped} rows."
-    if not_approved:
-        message += f" Excluded {not_approved} cancelled/denied registration(s)."
-
-    return {
-        "message": message,
-        "imported": imported,
-        "updated": updated,
-        "skipped": skipped,
-        "not_approved": not_approved,
-        "meeting_summary": meeting_summary,
-    }
-
-
-POLL_IDENTIFIER_COLUMNS = {"", "user_name", "email_address", "submitted_date_and_time"}
-
-
-def _section_marker_row(raw_rows, label, start=0):
-    """Find a row whose only non-empty cell matches `label` exactly (case-insensitive)."""
-    target = label.strip().lower()
-    for i in range(start, len(raw_rows)):
-        cells = [c.strip() for c in raw_rows[i]]
-        if cells and cells[0].lower() == target and not any(cells[1:]):
-            return i
-    return None
-
-
-def compute_poll_health_status(avg_rating: float) -> str:
-    if not avg_rating:
-        return "No Data"
-    return "Good" if avg_rating >= 4.3 else "Poor"
-
-
-def parse_poll_report(raw_rows):
-    """Parses Zoom's Poll Report export: an Overview block, a "Launched Polls"
-    summary table, then one response table per poll (named after the poll
-    itself) with a dynamic set of rating-question columns (1-5) plus an
-    optional free-text Remarks column."""
-
-    overview = {}
-    overview_row = _section_marker_row(raw_rows, "Overview")
-    if overview_row is not None and overview_row + 2 < len(raw_rows):
-        header = [normalize_header(c) for c in raw_rows[overview_row + 1]]
-        data = raw_rows[overview_row + 2]
-        for field in ("generate_time", "meeting_topic", "meeting_webinar_id", "actual_start_time"):
-            if field in header:
-                idx = header.index(field)
-                if idx < len(data):
-                    overview[field] = data[idx]
-
-    launched = []
-    launched_row = _section_marker_row(raw_rows, "Launched Polls")
-    if launched_row is not None and launched_row + 1 < len(raw_rows):
-        header = [normalize_header(c) for c in raw_rows[launched_row + 1]]
-        j = launched_row + 2
-        while j < len(raw_rows) and any(c.strip() for c in raw_rows[j]):
-            data = raw_rows[j]
-            launched.append({col: (data[k] if k < len(data) else "") for k, col in enumerate(header)})
-            j += 1
-
-    polls = []
-    search_from = 0
-    for entry in launched:
-        poll_name = entry.get("poll_name", "").strip()
-        if not poll_name:
-            continue
-
-        marker = _section_marker_row(raw_rows, poll_name, start=search_from)
-        if marker is None or marker + 1 >= len(raw_rows):
-            continue
-        search_from = marker + 1
-
-        headers = [normalize_header(c) for c in raw_rows[marker + 1]]
-        width = len(headers)
-
-        data_rows = []
-        j = marker + 2
-        while j < len(raw_rows) and any(c.strip() for c in raw_rows[j][:width]):
-            data_rows.append((raw_rows[j] + [""] * width)[:width])
-            j += 1
-
-        rating_cols = []
-        for idx, col in enumerate(headers):
-            if col in POLL_IDENTIFIER_COLUMNS or col == "remarks":
-                continue
-            values = [r[idx].strip() for r in data_rows]
-            non_empty = [v for v in values if v]
-            numeric = [v for v in non_empty if v.isdigit() and 1 <= int(v) <= 5]
-            if non_empty and len(numeric) >= max(1, len(non_empty) * 0.5):
-                rating_cols.append(idx)
-
-        # Business rule: average each question's responses on its own first
-        # (e.g. every "teaching style" score across all 176 people), then
-        # average those per-question averages together — not one blended
-        # average across every individual answer, which would weight
-        # respondents differently if some skipped a question.
-        question_averages = []
-        question_labels = []
-        raw_headers = raw_rows[marker + 1]
-        for idx in rating_cols:
-            scores = [int(r[idx].strip()) for r in data_rows if r[idx].strip().isdigit()]
-            if scores:
-                question_averages.append(round(sum(scores) / len(scores), 2))
-                # Question wording (first line — Zoom adds the 1-5 scale text below it).
-                raw = raw_headers[idx] if idx < len(raw_headers) else ""
-                question_labels.append(" ".join(str(raw).strip().splitlines()[0].split()) if str(raw).strip() else "")
-
-        avg_rating = round(sum(question_averages) / len(question_averages), 2) if question_averages else 0
-
-        polls.append({
-            "name": poll_name,
-            "questions": entry.get("questions", ""),
-            "responses": len(data_rows),
-            "question_averages": question_averages,
-            "question_labels": question_labels,
-            "average_rating": avg_rating,
-        })
-
-    total_responses = sum(p["responses"] for p in polls)
-    overall_avg = (
-        round(sum(p["average_rating"] * p["responses"] for p in polls) / total_responses, 2)
-        if total_responses else 0
-    )
-    highest = max((p["average_rating"] for p in polls), default=0)
-
-    return {
-        "overview": overview,
-        "polls": polls,
-        "polls_conducted": len(polls),
-        "poll_responses": total_responses,
-        "poll_average_rating": overall_avg,
-        "highest_rated_poll": highest,
-    }
-
-
-@app.post("/webinar-registrations/{session_id}/import-polls")
-async def import_webinar_polls(session_id: int, file: UploadFile = File(...)):
-
-    contents = await file.read()
-    is_csv = (file.filename or "").lower().endswith(".csv")
-
-    if is_csv:
-        text = decode_csv_bytes(contents)
-        raw_rows = list(csv.reader(io.StringIO(text)))
-    else:
-        raw = pd.read_excel(io.BytesIO(contents), header=None, dtype=str)
-        raw_rows = [["" if pd.isna(c) else str(c) for c in row] for row in raw.values.tolist()]
-
-    result = parse_poll_report(raw_rows)
-    health = compute_poll_health_status(result["poll_average_rating"])
-
-    message = (
-        f"Parsed {result['polls_conducted']} poll(s), {result['poll_responses']} total responses. "
-        f"Average rating {result['poll_average_rating']}/5 — Poll Health: {health}."
-    )
-
-    return {
-        "message": message,
-        **result,
-        "poll_health_status": health,
-    }
-
-
-@app.get("/export-webinar-pdf/{session_id}")
-def export_webinar_pdf(session_id: int, db: Session = Depends(get_db)):
-
-    webinar = (
-        db.query(ZoomAnalytics)
-        .filter(ZoomAnalytics.session_id == session_id)
-        .first()
-    )
-
-    if webinar is None:
-        return {"message": "Webinar not found"}
-
-    pdf_path = generate_webinar_report(webinar)
-
-    return FileResponse(
-        path=pdf_path,
-        filename=f"webinar_report_{session_id}.pdf",
-        media_type="application/pdf",
-    )
-
-
-# ==========================================================
-# RESOURCE PORTAL
-# ==========================================================
-
-def _log_audit(db, action, resource_id=None, session_id=None, details=None, user=None):
-    entry = AuditLog(
-        user=user,
-        action=action,
-        resource_id=resource_id,
-        session_id=session_id,
-        details=details,
-    )
-    db.add(entry)
-    db.commit()
-
-
-def _log_download(db, download_type, resource_id=None, session_id=None, user_id=None):
-    entry = ResourceDownloadLog(
-        resource_id=resource_id,
-        session_id=session_id,
-        user_id=user_id,
-        download_type=download_type,
-    )
-    db.add(entry)
-    db.commit()
-
-
-def _resolve_mentor_email(db, session=None, mentor_id=None, mentor_name=None):
-    if session and session.mentor_email:
-        return session.mentor_email
-
-    mentor = None
-    if mentor_id:
-        mentor = db.query(Mentor).filter(Mentor.id == mentor_id).first()
-    if not mentor and mentor_name:
-        mentor = db.query(Mentor).filter(Mentor.name == mentor_name).first()
-
-    return mentor.email if mentor else None
-
-
-def _send_resource_email(
-    db,
-    recipient,
-    email_type,
-    subject,
-    body,
-    resource_requirement_id=None,
-    session_id=None,
-    mentor_id=None,
-    reminder_number=None,
-):
-    settings = get_settings(db)
-
-    if not settings.email_notifications_enabled:
-        db.add(ResourceEmailLog(
-            resource_requirement_id=resource_requirement_id,
-            session_id=session_id,
-            mentor_id=mentor_id,
-            email=recipient or "",
-            email_type=email_type,
-            reminder_number=reminder_number,
-            status="Skipped",
-            error_message="Email notifications are paused in Settings",
-        ))
-        db.commit()
-        return False
-
-    if not recipient:
-        db.add(ResourceEmailLog(
-            resource_requirement_id=resource_requirement_id,
-            session_id=session_id,
-            mentor_id=mentor_id,
-            email="",
-            email_type=email_type,
-            reminder_number=reminder_number,
-            status="Failed",
-            error_message="No mentor email on file",
-        ))
-        db.commit()
-        _log_audit(db, "Email Failed", session_id=session_id, details=f"{email_type}: no recipient email")
-        return False
-
-    success, error = send_generic_email(recipient, subject, body)
-
-    db.add(ResourceEmailLog(
-        resource_requirement_id=resource_requirement_id,
-        session_id=session_id,
-        mentor_id=mentor_id,
-        email=recipient,
-        email_type=email_type,
-        reminder_number=reminder_number,
-        status="Sent" if success else "Failed",
-        error_message=error,
-    ))
-    db.commit()
-
-    if not success:
-        _log_audit(db, "Email Failed", session_id=session_id, details=f"{email_type}: {error}")
-
-    return success
-
-
-def _send_reminder_for_requirement(db, requirement, session=None):
-    """Shared by the manual 'Send Reminder' endpoint and the scheduler.
-    Returns (sent: bool, error: str | None) — error is a business-rule rejection
-    (not due for another reminder yet, nothing pending), not an SMTP failure.
-    Idempotency is governed by next_reminder_at (interval-based, see below) —
-    NOT a once-per-calendar-day cap, so a 2-hour cadence can actually fire more
-    than once a day."""
-    if requirement.status in ("Complete", "Not Required"):
-        return False, "Requirement is not pending"
-
-    now = datetime.utcnow()
-
-    if requirement.next_reminder_at and requirement.next_reminder_at > now:
-        return False, "Not due for another reminder yet"
-
-    if session is None:
-        session = db.query(SessionModel).filter(SessionModel.id == requirement.session_id).first()
-
-    if not session:
-        return False, "Session not found"
-
-    recipient = _resolve_mentor_email(db, session, requirement.mentor_id, requirement.mentor_name)
-
-    settings = get_settings(db)
-
-    reminder_number = (requirement.reminder_count or 0) + 1
-    is_final = reminder_number >= settings.max_reminders_before_final
-
-    token = get_or_create_session_token(db, session)
-    link = submission_url(session)
-
-    subject, body = reminder_email(session, [requirement], submission_url=link, is_final=is_final)
-
-    success = _send_resource_email(
-        db,
-        recipient,
-        "Final Reminder" if is_final else "Reminder",
-        subject,
-        body,
-        resource_requirement_id=requirement.id,
-        session_id=requirement.session_id,
-        mentor_id=requirement.mentor_id,
-        reminder_number=reminder_number,
-    )
-
-    requirement.reminder_count = reminder_number
-    requirement.last_reminder_sent_at = now
-    requirement.next_reminder_at = now + timedelta(hours=settings.reminder_interval_hours or 2.0)
-    db.commit()
-
-    _log_audit(
-        db,
-        "Reminder Sent",
-        session_id=requirement.session_id,
-        details=f"{requirement.resource_name} (#{reminder_number})",
-    )
-
-    return success, None
-
-
-def _resource_to_dict(r):
-    return {
-        "id": r.id,
-        "session_id": r.session_id,
-        "mentor_id": r.mentor_id,
-        "mentor_name": r.mentor_name,
-        "batch_name": r.batch_name,
-        "course_name": r.course_name,
-        "session_topic": r.session_topic,
-        "session_date": r.session_date,
-        "resource_type": r.resource_type,
-        "resource_category": r.resource_category,
-        "resource_title": r.resource_title,
-        "resource_url": r.resource_url,
-        "file_path": r.file_path,
-        "file_name": r.file_name,
-        "file_size": r.file_size,
-        "mime_type": r.mime_type,
-        "description": r.description,
-        "submitted_at": r.submitted_at,
-        "created_at": r.created_at,
-        "updated_at": r.updated_at,
-        "status": r.status,
-        "is_required": r.is_required,
-        "due_at": r.due_at,
-        "received_at": r.received_at,
-        "delay_minutes": r.delay_minutes,
-        "delay_hours": r.delay_hours,
-        "reminder_count": r.reminder_count,
-        "last_reminder_sent_at": r.last_reminder_sent_at,
-        "next_reminder_at": r.next_reminder_at,
-        "created_by": r.created_by,
-        "updated_by": r.updated_by,
-    }
-
-
-def _requirement_to_dict(r):
-    return {
-        "id": r.id,
-        "session_id": r.session_id,
-        "mentor_id": r.mentor_id,
-        "mentor_name": r.mentor_name,
-        "resource_type": r.resource_type,
-        "resource_category": r.resource_category,
-        "resource_name": r.resource_name,
-        "is_required": r.is_required,
-        "due_at": r.due_at,
-        "status": r.status,
-        "received_at": r.received_at,
-        "reminder_count": r.reminder_count,
-        "last_reminder_sent_at": r.last_reminder_sent_at,
-        "next_reminder_at": r.next_reminder_at,
-        "created_at": r.created_at,
-        "updated_at": r.updated_at,
-    }
-
-
-# ----------------------------------------------------------
-# Resources (submitted items)
-# ----------------------------------------------------------
-
-def _create_resource_core(
-    db,
-    *,
-    session_id,
-    mentor_id,
-    mentor_name,
-    batch_name,
-    course_name,
-    session_topic,
-    session_date,
-    resource_type,
-    resource_category,
-    resource_title,
-    resource_url,
-    description,
-    is_required,
-    created_by,
-    file,
-):
-    """Shared by the ops-facing POST /resources (trusts client-supplied
-    session/mentor identity) and the public POST /resources/submit/{token}
-    (identity is derived from the token, never from the client)."""
-    existing = (
-        db.query(Resource)
-        .filter(
-            Resource.session_id == session_id,
-            Resource.mentor_name == mentor_name,
-            Resource.resource_type == resource_type,
-            Resource.resource_title == resource_title,
-        )
-        .first()
-    )
-
-    if existing:
-        return {
-            "success": False,
-            "message": "This resource has already been submitted.",
-            "resource_id": existing.id,
-        }
-
-    file_meta = {}
-    if file is not None and file.filename:
-        file_meta = save_file(file)
-
-    now = datetime.utcnow()
-
-    # Look up a matching pending requirement first, so we know the deadline
-    # this submission is being measured against.
-    requirement = (
-        db.query(ResourceRequirement)
-        .filter(
-            ResourceRequirement.session_id == session_id,
-            ResourceRequirement.resource_type == resource_type,
-            ResourceRequirement.status.in_(["Pending", "Overdue"]),
-        )
-        .first()
-    )
-
-    # No requirement configured for this session/type — self-declare one so
-    # this submission is still trackable (every completed session should have
-    # a trackable resource requirement, whether or not Ops pre-configured it).
-    if not requirement and session_id is not None:
-        requirement = ResourceRequirement(
-            session_id=session_id,
-            mentor_id=mentor_id,
-            mentor_name=mentor_name,
-            resource_type=resource_type,
-            resource_category=resource_category,
-            resource_name=resource_title,
-            is_required=is_required,
-            status="Pending",
-        )
-        db.add(requirement)
-        db.commit()
-        db.refresh(requirement)
-    elif requirement and not requirement.resource_category and resource_category:
-        requirement.resource_category = resource_category
-
-    due_at = requirement.due_at if requirement else None
-    delay_minutes, delay_hours = compute_delay(due_at, now)
-
-    new_resource = Resource(
-        session_id=session_id,
-        mentor_id=mentor_id,
-        mentor_name=mentor_name,
-        batch_name=batch_name,
-        course_name=course_name,
-        session_topic=session_topic,
-        session_date=session_date,
-        resource_type=resource_type,
-        resource_category=resource_category,
-        resource_title=resource_title,
-        resource_url=resource_url,
-        file_path=file_meta.get("file_path"),
-        file_name=file_meta.get("file_name"),
-        file_size=file_meta.get("file_size"),
-        mime_type=file_meta.get("mime_type"),
-        description=description,
-        is_required=is_required,
-        status="Submitted",
-        submitted_at=now,
-        due_at=due_at,
-        received_at=now,
-        delay_minutes=delay_minutes,
-        delay_hours=delay_hours,
-        created_by=created_by,
-    )
-
-    db.add(new_resource)
-    db.commit()
-    db.refresh(new_resource)
-
-    if requirement:
-        requirement.received_at = now
-        refresh_requirement_status(requirement, now)
-        db.commit()
-
-    _log_audit(
-        db,
-        "Resource Created",
-        resource_id=new_resource.id,
-        session_id=session_id,
-        user=created_by,
-    )
-
-    # Thank-you email — only ever reached after the DB commit above succeeded.
-    recipient = _resolve_mentor_email(db, mentor_id=mentor_id, mentor_name=mentor_name)
-    confirm_subject, confirm_body = confirmation_email(new_resource)
-    _send_resource_email(
-        db,
-        recipient,
-        "Submission Confirmation",
-        confirm_subject,
-        confirm_body,
-        session_id=session_id,
-        mentor_id=mentor_id,
-    )
-
-    if OPS_NOTIFICATION_EMAIL:
-        ops_subject, ops_body = ops_notification_email(new_resource)
-        _send_resource_email(
-            db,
-            OPS_NOTIFICATION_EMAIL,
-            "Operations Notification",
-            ops_subject,
-            ops_body,
-            session_id=session_id,
-            mentor_id=mentor_id,
-        )
-
-    return {
-        "success": True,
-        "message": "Resource submitted successfully",
-        "id": new_resource.id,
-    }
-
-
-@app.post("/resources")
-def create_resource(
-    session_id: int = Form(None),
-    mentor_id: int = Form(None),
-    mentor_name: str = Form(None),
-    batch_name: str = Form(None),
-    course_name: str = Form(None),
-    session_topic: str = Form(None),
-    session_date: str = Form(None),
-    resource_type: str = Form(...),
-    resource_category: str = Form(None),
-    resource_title: str = Form(...),
-    resource_url: str = Form(None),
-    description: str = Form(None),
-    is_required: bool = Form(True),
-    created_by: str = Form(None),
-    file: UploadFile = File(None),
-):
-    db = SessionLocal()
-
-    try:
-        return _create_resource_core(
-            db,
-            session_id=session_id,
-            mentor_id=mentor_id,
-            mentor_name=mentor_name,
-            batch_name=batch_name,
-            course_name=course_name,
-            session_topic=session_topic,
-            session_date=session_date,
-            resource_type=resource_type,
-            resource_category=resource_category,
-            resource_title=resource_title,
-            resource_url=resource_url,
-            description=description,
-            is_required=is_required,
-            created_by=created_by,
-            file=file,
-        )
-    finally:
-        db.close()
-
-
-# ----------------------------------------------------------
-# Public, token-scoped mentor submission (no login) — the session/mentor
-# identity is always derived from the token server-side, never trusted from
-# the client, so a mentor can only ever act on the one session the link was
-# generated for.
-# ----------------------------------------------------------
-
-@app.get("/resources/submit/{token}")
-def get_submission_context(token: str, db: Session = Depends(get_db)):
-    session = get_session_by_token(db, token)
-    if not session:
-        return {"success": False, "message": "Invalid or expired link"}
-
-    detail = session_resource_detail(db, session.id)
-
-    return {
-        "success": True,
-        "session": {
-            "id": session.id,
-            "topic": session.topic,
-            "batch_name": session.batch_name,
-            "course_name": session.course_name,
-            "mentor_name": session.mentor_name,
-            "session_date": session.session_date,
-        },
-        "pending_requirements": [
-            _requirement_to_dict(r) for r in detail["requirements"]
-            if r.status in ("Pending", "Overdue")
-        ],
-        "submitted_resources": [_resource_to_dict(r) for r in detail["resources"]],
-    }
-
-
-@app.post("/resources/submit/{token}")
-def submit_resource_via_token(
-    token: str,
-    resource_type: str = Form(...),
-    resource_category: str = Form(None),
-    resource_title: str = Form(...),
-    resource_url: str = Form(None),
-    description: str = Form(None),
-    is_required: bool = Form(True),
-    file: UploadFile = File(None),
-):
-    db = SessionLocal()
-
-    try:
-        session = get_session_by_token(db, token)
-        if not session:
-            return {"success": False, "message": "Invalid or expired link"}
-
-        return _create_resource_core(
-            db,
-            session_id=session.id,
-            mentor_id=None,
-            mentor_name=session.mentor_name,
-            batch_name=session.batch_name,
-            course_name=session.course_name,
-            session_topic=session.topic,
-            session_date=session.session_date,
-            resource_type=resource_type,
-            resource_category=resource_category,
-            resource_title=resource_title,
-            resource_url=resource_url,
-            description=description,
-            is_required=is_required,
-            created_by="mentor-link",
-            file=file,
-        )
-    finally:
-        db.close()
-
-
-@app.get("/resources")
-def list_resources(
-    session_id: int = None,
-    mentor_id: int = None,
-    mentor_name: str = None,
-    batch_name: str = None,
-    course_name: str = None,
-    resource_type: str = None,
-    resource_category: str = None,
-    status: str = None,
-    search: str = None,
-):
-    db = SessionLocal()
-
-    try:
-        query = db.query(Resource)
-
-        if session_id is not None:
-            query = query.filter(Resource.session_id == session_id)
-        if mentor_id is not None:
-            query = query.filter(Resource.mentor_id == mentor_id)
-        if mentor_name:
-            query = query.filter(Resource.mentor_name == mentor_name)
-        if batch_name:
-            query = query.filter(Resource.batch_name == batch_name)
-        if course_name:
-            query = query.filter(Resource.course_name == course_name)
-        if resource_type:
-            query = query.filter(Resource.resource_type == resource_type)
-        if resource_category:
-            query = query.filter(Resource.resource_category == resource_category)
-        if status:
-            query = query.filter(Resource.status == status)
-        if search:
-            like = f"%{search}%"
-            query = query.filter(
-                (Resource.resource_title.ilike(like))
-                | (Resource.session_topic.ilike(like))
-                | (Resource.mentor_name.ilike(like))
-                | (Resource.batch_name.ilike(like))
-                | (Resource.course_name.ilike(like))
-            )
-
-        resources = query.order_by(Resource.created_at.desc()).all()
-
-        return [_resource_to_dict(r) for r in resources]
-
-    finally:
-        db.close()
-
-
-@app.get("/resources/pending")
-def get_pending_resources(mentor_name: str = None, batch_name: str = None, course_name: str = None):
-    db = SessionLocal()
-
-    try:
-        rows = list_pending_requirements(db)
-
-        if mentor_name:
-            rows = [r for r in rows if r["mentor_name"] == mentor_name]
-        if batch_name:
-            rows = [r for r in rows if r["batch_name"] == batch_name]
-        if course_name:
-            wanted = course_name.strip().lower()
-            rows = [r for r in rows if (r.get("course_name") or r.get("batch_name") or "").strip().lower() == wanted]
-
-        return rows
-
-    finally:
-        db.close()
-
-
-@app.get("/resources/export")
-def export_resources(format: str = "excel"):
-    db = SessionLocal()
-
-    try:
-        rows = build_export_rows(db)
-        df = pd.DataFrame(rows)
-
-        if format == "csv":
-            file_name = "resource_report.csv"
-            df.to_csv(file_name, index=False)
-            media_type = "text/csv"
-        else:
-            file_name = "resource_report.xlsx"
-            df.to_excel(file_name, index=False)
-            media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-
-        return FileResponse(file_name, filename=file_name, media_type=media_type)
-
-    finally:
-        db.close()
-
-
-@app.get("/resources/{resource_id}")
-def get_resource(resource_id: int):
-    db = SessionLocal()
-
-    try:
-        r = db.query(Resource).filter(Resource.id == resource_id).first()
-
-        if not r:
-            return {"message": "Resource not found"}
-
-        return _resource_to_dict(r)
-
-    finally:
-        db.close()
-
-
-@app.put("/resources/{resource_id}")
-def update_resource(resource_id: int, data: ResourceUpdate):
-    db = SessionLocal()
-
-    try:
-        r = db.query(Resource).filter(Resource.id == resource_id).first()
-
-        if not r:
-            return {"message": "Resource not found"}
-
-        if data.resource_title is not None:
-            r.resource_title = data.resource_title
-        if data.resource_url is not None:
-            r.resource_url = data.resource_url
-        if data.description is not None:
-            r.description = data.description
-        if data.status is not None:
-            r.status = data.status
-
-        r.updated_by = data.updated_by
-        r.updated_at = datetime.utcnow()
-
-        db.commit()
-        db.refresh(r)
-
-        _log_audit(
-            db,
-            "Resource Updated",
-            resource_id=r.id,
-            session_id=r.session_id,
-            user=data.updated_by,
-        )
-
-        return {"message": "Resource updated successfully"}
-
-    finally:
-        db.close()
-
-
-@app.delete("/resources/{resource_id}")
-def delete_resource(resource_id: int):
-    db = SessionLocal()
-
-    try:
-        r = db.query(Resource).filter(Resource.id == resource_id).first()
-
-        if not r:
-            return {"message": "Resource not found"}
-
-        session_id = r.session_id
-        db.delete(r)
-        db.commit()
-
-        _log_audit(db, "Resource Deleted", resource_id=resource_id, session_id=session_id)
-
-        return {"message": "Resource deleted successfully"}
-
-    finally:
-        db.close()
-
-
-# ----------------------------------------------------------
-# Resource Requirements (what's required for a session)
-# ----------------------------------------------------------
-
-def _create_requirements_for_session(db, session, items, mentor_id=None, mentor_name=None, explicit_due_at=None):
-    """items: iterable of dicts with resource_type, resource_category (optional),
-    resource_name, is_required (optional, default True). Skips any item whose
-    (session, resource_type) already has a requirement. Sends the "Initial
-    Resource Request" email (with the session's submission link) if anything
-    new was created. Shared by the ops-facing POST /resource-requirements and
-    the auto-trigger on session completion."""
-    settings = get_settings(db)
-    due_at = explicit_due_at or compute_due_at(session, settings)
-    mentor_name = mentor_name or session.mentor_name
-
-    created = []
-    for item in items:
-        resource_type = item["resource_type"]
-        existing = (
-            db.query(ResourceRequirement)
-            .filter(
-                ResourceRequirement.session_id == session.id,
-                ResourceRequirement.resource_type == resource_type,
-            )
-            .first()
-        )
-        if existing:
-            continue
-
-        requirement = ResourceRequirement(
-            session_id=session.id,
-            mentor_id=mentor_id,
-            mentor_name=mentor_name,
-            resource_type=resource_type,
-            resource_category=item.get("resource_category"),
-            resource_name=item["resource_name"],
-            is_required=item.get("is_required", True),
-            due_at=due_at,
-            status="Pending",
-        )
-        db.add(requirement)
-        created.append(requirement)
-
-    db.commit()
-
-    for r in created:
-        db.refresh(r)
-        _log_audit(db, "Requirement Created", session_id=r.session_id, details=r.resource_name)
-
-    if created:
-        recipient = _resolve_mentor_email(db, session, mentor_id, mentor_name)
-        get_or_create_session_token(db, session)
-        link = submission_url(session)
-        subject, body = initial_request_email(session, created, submission_url=link)
-        _send_resource_email(
-            db,
-            recipient,
-            "Initial Resource Request",
-            subject,
-            body,
-            session_id=session.id,
-            mentor_id=mentor_id,
-        )
-
-    return created
-
-
-def _ensure_default_requirements(db, session):
-    """Auto-creates the standard resource requirement set the first time a
-    session is marked Completed — closes the workflow's own first step,
-    which otherwise has no UI or automatic trigger at all."""
-    already_configured = (
-        db.query(ResourceRequirement).filter(ResourceRequirement.session_id == session.id).first()
-    )
-    if already_configured:
-        return []
-
-    return _create_requirements_for_session(db, session, DEFAULT_REQUIREMENTS)
-
-
-@app.post("/resource-requirements")
-def create_resource_requirements(data: ResourceRequirementCreate):
-    db = SessionLocal()
-
-    try:
-        session = db.query(SessionModel).filter(SessionModel.id == data.session_id).first()
-        if not session:
-            return {"message": "Session not found", "created_count": 0, "ids": []}
-
-        items = [
-            {
-                "resource_type": item.resource_type,
-                "resource_category": item.resource_category,
-                "resource_name": item.resource_name,
-                "is_required": item.is_required,
-            }
-            for item in data.requirements
-        ]
-
-        created = _create_requirements_for_session(
-            db,
-            session,
-            items,
-            mentor_id=data.mentor_id,
-            mentor_name=data.mentor_name,
-            explicit_due_at=data.due_at,
-        )
-
-        return {
-            "message": f"{len(created)} requirement(s) created",
-            "created_count": len(created),
-            "ids": [r.id for r in created],
-        }
-
-    finally:
-        db.close()
-
-
-@app.get("/resource-requirements")
-def list_resource_requirements(
-    session_id: int = None,
-    mentor_id: int = None,
-    mentor_name: str = None,
-    resource_category: str = None,
-    status: str = None,
-):
-    db = SessionLocal()
-
-    try:
-        query = db.query(ResourceRequirement)
-
-        if session_id is not None:
-            query = query.filter(ResourceRequirement.session_id == session_id)
-        if mentor_id is not None:
-            query = query.filter(ResourceRequirement.mentor_id == mentor_id)
-        if mentor_name:
-            query = query.filter(ResourceRequirement.mentor_name == mentor_name)
-        if resource_category:
-            query = query.filter(ResourceRequirement.resource_category == resource_category)
-        if status:
-            query = query.filter(ResourceRequirement.status == status)
-
-        requirements = query.order_by(ResourceRequirement.due_at.asc()).all()
-
-        return [_requirement_to_dict(r) for r in requirements]
-
-    finally:
-        db.close()
-
-
-@app.get("/resource-requirements/{requirement_id}")
-def get_resource_requirement(requirement_id: int):
-    db = SessionLocal()
-
-    try:
-        r = (
-            db.query(ResourceRequirement)
-            .filter(ResourceRequirement.id == requirement_id)
-            .first()
-        )
-
-        if not r:
-            return {"message": "Requirement not found"}
-
-        return _requirement_to_dict(r)
-
-    finally:
-        db.close()
-
-
-@app.put("/resource-requirements/{requirement_id}/status")
-def update_resource_requirement_status(requirement_id: int, data: ResourceRequirementStatusUpdate):
-    db = SessionLocal()
-
-    try:
-        r = (
-            db.query(ResourceRequirement)
-            .filter(ResourceRequirement.id == requirement_id)
-            .first()
-        )
-
-        if not r:
-            return {"message": "Requirement not found"}
-
-        r.status = data.status
-        r.updated_at = datetime.utcnow()
-
-        if data.status == "Complete" and not r.received_at:
-            r.received_at = datetime.utcnow()
-
-        db.commit()
-
-        if data.status == "Complete":
-            action = "Requirement Completed"
-        elif data.status == "Not Required":
-            action = "Requirement Closed"
-        else:
-            action = "Requirement Updated"
-
-        _log_audit(
-            db,
-            action,
-            session_id=r.session_id,
-            details=f"{r.resource_name} -> {data.status}",
-            user=data.updated_by,
-        )
-
-        return {"message": "Requirement status updated successfully"}
-
-    finally:
-        db.close()
-
-
-@app.post("/resource-requirements/{requirement_id}/send-reminder")
-def send_manual_reminder(requirement_id: int):
-    db = SessionLocal()
-
-    try:
-        r = (
-            db.query(ResourceRequirement)
-            .filter(ResourceRequirement.id == requirement_id)
-            .first()
-        )
-
-        if not r:
-            return {"message": "Requirement not found"}
-
-        sent, error = _send_reminder_for_requirement(db, r)
-
-        if error:
-            return {"success": False, "message": error}
-
-        return {
-            "success": sent,
-            "message": "Reminder sent successfully" if sent else "Reminder logged but email delivery failed",
-        }
-
-    finally:
-        db.close()
-
-
-@app.delete("/resource-requirements/{requirement_id}")
-def delete_resource_requirement(requirement_id: int):
-    db = SessionLocal()
-
-    try:
-        r = (
-            db.query(ResourceRequirement)
-            .filter(ResourceRequirement.id == requirement_id)
-            .first()
-        )
-
-        if not r:
-            return {"message": "Requirement not found"}
-
-        session_id = r.session_id
-        db.delete(r)
-        db.commit()
-
-        _log_audit(db, "Requirement Closed", session_id=session_id, details="deleted")
-
-        return {"message": "Requirement deleted successfully"}
-
-    finally:
-        db.close()
-
-
-# ----------------------------------------------------------
-# Resource Tracking (cross-session view)
-# ----------------------------------------------------------
-
-@app.get("/resource-tracking")
-def resource_tracking(
-    mentor_name: str = None,
-    batch_name: str = None,
-    course_name: str = None,
-    status: str = None,
-):
-    db = SessionLocal()
-
-    try:
-        rows = build_tracking_table(db)
-
-        if mentor_name:
-            rows = [r for r in rows if r["mentor_name"] == mentor_name]
-        if batch_name:
-            rows = [r for r in rows if r["batch_name"] == batch_name]
-        if course_name:
-            rows = [r for r in rows if r["course_name"] == course_name]
-        if status:
-            rows = [r for r in rows if r["status"] == status]
-
-        return rows
-
-    finally:
-        db.close()
-
-
-@app.get("/resource-tracking/{session_id}")
-def resource_tracking_detail(session_id: int):
-    db = SessionLocal()
-
-    try:
-        detail = session_resource_detail(db, session_id)
-
-        if not detail:
-            return {"message": "Session not found"}
-
-        session = detail["session"]
-
-        return {
-            "session": {
-                "id": session.id,
-                "topic": session.topic,
-                "course_name": session.course_name,
-                "batch_name": session.batch_name,
-                "mentor_name": session.mentor_name,
-                "mentor_email": session.mentor_email,
-                "session_date": session.session_date,
-                "session_time": session.session_time,
-                "status": session.status,
-            },
-            "status": detail["status"],
-            "required_count": detail["required_count"],
-            "received_count": detail["received_count"],
-            "missing_count": detail["missing_count"],
-            "missing_resources": detail["missing_resources"],
-            "due_at": detail["due_at"],
-            "received_at": detail["received_at"],
-            "delay_hours": detail["delay_hours"],
-            "reminder_count": detail["reminder_count"],
-            "requirements": [_requirement_to_dict(r) for r in detail["requirements"]],
-            "resources": [_resource_to_dict(r) for r in detail["resources"]],
-            "emails": [
-                {
-                    "id": e.id,
-                    "email": e.email,
-                    "email_type": e.email_type,
-                    "sent_at": e.sent_at,
-                    "reminder_number": e.reminder_number,
-                    "status": e.status,
-                    "error_message": e.error_message,
-                }
-                for e in detail["emails"]
-            ],
-        }
-
-    finally:
-        db.close()
-
-
-# ----------------------------------------------------------
-# Resource Download / Preview / LMS Package
-# ----------------------------------------------------------
-
-@app.get("/resources/{resource_id}/download")
-def download_resource(resource_id: int, user_id: str = None):
-    db = SessionLocal()
-
-    try:
-        r = db.query(Resource).filter(Resource.id == resource_id).first()
-
-        if not r:
-            return {"message": "Resource not found"}
-
-        if not r.file_path or not os.path.exists(r.file_path):
-            return {"message": "This resource has no downloadable file — open the URL instead."}
-
-        _log_download(db, "Individual", resource_id=r.id, session_id=r.session_id, user_id=user_id)
-        _log_audit(db, "Resource Downloaded", resource_id=r.id, session_id=r.session_id, user=user_id)
-
-        return FileResponse(
-            path=r.file_path,
-            filename=r.file_name or os.path.basename(r.file_path),
-            media_type=r.mime_type or "application/octet-stream",
-        )
-
-    finally:
-        db.close()
-
-
-@app.get("/resources/{resource_id}/preview")
-def preview_resource(resource_id: int, user_id: str = None):
-    db = SessionLocal()
-
-    try:
-        r = db.query(Resource).filter(Resource.id == resource_id).first()
-
-        if not r:
-            return {"message": "Resource not found"}
-
-        if not r.file_path or not os.path.exists(r.file_path):
-            return {"message": "This resource has no previewable file — open the URL instead."}
-
-        _log_download(db, "Preview", resource_id=r.id, session_id=r.session_id, user_id=user_id)
-
-        return FileResponse(
-            path=r.file_path,
-            media_type=r.mime_type or "application/octet-stream",
-            headers={"Content-Disposition": f'inline; filename="{r.file_name}"'},
-        )
-
-    finally:
-        db.close()
-
-
-@app.get("/resources/{resource_id}/download-lms")
-def download_resource_for_lms(resource_id: int, user_id: str = None):
-    db = SessionLocal()
-
-    try:
-        r = db.query(Resource).filter(Resource.id == resource_id).first()
-
-        if not r:
-            return {"message": "Resource not found"}
-
-        if not r.file_path or not os.path.exists(r.file_path):
-            return {"message": "This resource has no downloadable file — open the URL instead."}
-
-        _log_download(db, "Individual", resource_id=r.id, session_id=r.session_id, user_id=user_id)
-        _log_audit(db, "Resource Downloaded", resource_id=r.id, session_id=r.session_id, user=user_id, details="LMS filename")
-
-        return FileResponse(
-            path=r.file_path,
-            filename=lms_filename(r),
-            media_type=r.mime_type or "application/octet-stream",
-        )
-
-    finally:
-        db.close()
-
-
-@app.get("/sessions/{session_id}/resources/lms-package")
-def download_lms_package(session_id: int, user_id: str = None):
-    db = SessionLocal()
-
-    try:
-        package = build_lms_package(db, session_id)
-
-        if not package:
-            return {"message": "No resources found for this session."}
-
-        zip_path, zip_name = package
-
-        _log_download(db, "LMS Package", session_id=session_id, user_id=user_id)
-        _log_audit(db, "LMS Package Downloaded", session_id=session_id, user=user_id)
-
-        return FileResponse(
-            path=zip_path,
-            filename=zip_name,
-            media_type="application/zip",
-        )
-
-    finally:
-        db.close()
-
-
-# ----------------------------------------------------------
-# Reminder Scheduler
-# ----------------------------------------------------------
-
-@app.get("/resource-scheduler/status")
-def resource_scheduler_status(db: Session = Depends(get_db)):
-    settings = get_settings(db)
-    return {
-        "enabled": settings.reminder_scheduler_enabled,
-        "interval_hours": REMINDER_INTERVAL_HOURS,
-        "reminder_interval_hours": settings.reminder_interval_hours,
-        "reminder_window_start_hour": settings.reminder_window_start_hour,
-        "reminder_window_end_hour": settings.reminder_window_end_hour,
-        "reminder_timezone": settings.reminder_timezone,
-        "weekend_deadline_enabled": settings.weekend_deadline_enabled,
-    }
-
-
-@app.post("/resource-scheduler/run")
-def resource_scheduler_run(dry_run: bool = True):
-    # respect_toggle=False: a manual/ops-triggered run always executes,
-    # bypassing both the enabled toggle and the reminder time window — those
-    # only gate the automatic background tick.
-    return run_reminder_check(dry_run=dry_run, respect_toggle=False)
-
-
-# ----------------------------------------------------------
-# Settings
-# ----------------------------------------------------------
-
-@app.get("/settings")
-def read_settings(db: Session = Depends(get_db)):
-    return settings_to_dict(get_settings(db))
-
-
-@app.put("/settings")
-def update_settings(data: AppSettingsUpdate, db: Session = Depends(get_db)):
-    settings = get_settings(db)
-
-    for field, value in data.dict(exclude_unset=True, exclude={"updated_by"}).items():
-        setattr(settings, field, value)
-
-    db.commit()
-    db.refresh(settings)
-    _log_audit(db, "Settings Updated", user=data.updated_by)
-
-    return settings_to_dict(settings)
-
-
-# ----------------------------------------------------------
-# Resource Analytics
-# ----------------------------------------------------------
-
-@app.get("/resource-analytics")
-def resource_analytics():
-    db = SessionLocal()
-
-    try:
-        return compute_resource_analytics(db)
-
-    finally:
-        db.close()
-
-
-@app.get("/resource-analytics/mentors")
-def resource_analytics_mentors():
-    db = SessionLocal()
-
-    try:
-        return compute_mentor_performance(db)
-
-    finally:
-        db.close()
-
-
-@app.get("/resource-analytics/at-risk-mentors")
-def resource_analytics_at_risk_mentors():
-    db = SessionLocal()
-
-    try:
-        return compute_at_risk_mentors(db)
-
-    finally:
-        db.close()
-
-
-@app.get("/resource-analytics/mentor-heatmap")
-def resource_analytics_mentor_heatmap(weeks: int = 4):
-    db = SessionLocal()
-
-    try:
-        return compute_mentor_heatmap(db, weeks=weeks)
-
-    finally:
-        db.close()
-
-
-# ----------------------------------------------------------
-# Mentor 360 — Mentor Business Performance
-# ----------------------------------------------------------
-
-def _mentor_360_filter_description(course_name, batch_name, mentor_name, date_from, date_to, classification=None, risk=None):
-    parts = []
-    if course_name:
-        parts.append(f"Course = {course_name}")
-    if batch_name:
-        parts.append(f"Batch = {batch_name}")
-    if mentor_name:
-        parts.append(f"Mentor = {mentor_name}")
-    if classification:
-        parts.append(f"Performance = {classification}")
-    if risk:
-        parts.append(f"Risk = {risk}")
-    if date_from:
-        parts.append(f"From {date_from}")
-    if date_to:
-        parts.append(f"To {date_to}")
-    return "; ".join(parts) if parts else "All data (no filters applied)"
-
-
-# Same dimension list and labels the Mentor 360 page uses for its
-# "Average Score by Dimension" chart, so exports match the portal.
-_MENTOR_360_DIMENSIONS = [
-    ("Delivery", "delivery_performance"),
-    ("Attendance", "attendance_engagement"),
-    ("Learner Exp.", "learner_experience"),
-    ("Quality", "session_quality"),
-    ("Resources", "resource_compliance"),
-    ("Reliability", "reliability"),
-    ("Productivity", "productivity"),
-    ("Cost Eff.", "cost_efficiency"),
-]
-
-
-def _mentor_360_quadrant(x, y):
-    # Thresholds mirror PerformanceMatrix.jsx on the frontend.
-    if x >= 75 and y >= 75:
-        return "Top Performer"
-    if x >= 75:
-        return "Quality Concern"
-    if y >= 75:
-        return "Operational Concern"
-    return "Critical"
-
-
-def _mentor_360_report_analytics(rows):
-    """Everything the Mentor 360 page charts, computed from the same filtered
-    rows so the PDF/Excel exports show exactly what is on screen."""
-    classification_colors = {"Excellent": "#16a34a", "Strong Performer": "#2563eb", "Needs Attention": "#f59e0b", "At Risk": "#ea580c", "Critical": "#dc2626"}
-    risk_colors = {"Low": "#16a34a", "Medium": "#f59e0b", "High": "#ea580c", "Critical": "#dc2626"}
-
-    classification = [
-        {"label": label, "count": sum(1 for r in rows if r["classification"] == label), "color": color}
-        for label, color in classification_colors.items()
-    ]
-    risk = [
-        {"label": label, "count": sum(1 for r in rows if r["risk"] == label), "color": color}
-        for label, color in risk_colors.items()
-    ]
-
-    dimension_averages = []
-    for label, key in _MENTOR_360_DIMENSIONS:
-        scores = [r[key]["score"] for r in rows if r.get(key) and isinstance(r[key].get("score"), (int, float))]
-        if scores:
-            dimension_averages.append({"name": label, "value": round(sum(scores) / len(scores), 1)})
-
-    matrix = []
-    for r in rows:
-        d, le = r.get("delivery_performance"), r.get("learner_experience")
-        x = d["score"] if d and isinstance(d.get("score"), (int, float)) else None
-        y = le["score"] if le and isinstance(le.get("score"), (int, float)) else None
-        if x is None or y is None:
-            continue
-        served = (r.get("productivity") or {}).get("learners_served") or 1
-        matrix.append({"mentor_name": r["mentor_name"], "x": x, "y": y, "learners_served": served, "quadrant": _mentor_360_quadrant(x, y)})
-
-    return {"classification": classification, "risk": risk, "dimension_averages": dimension_averages, "matrix": matrix}
-
-
-def _mentor_360_scorecard_filtered(db, course_name, batch_name, mentor_name, date_from, date_to, classification=None, risk=None):
-    rows = get_mentor_scorecard(
-        db, mentor_name=mentor_name, course_name=course_name, batch_name=batch_name,
-        date_from=date_from, date_to=date_to,
-    )
-    if classification:
-        rows = [r for r in rows if r["classification"] == classification]
-    if risk:
-        rows = [r for r in rows if r["risk"] == risk]
-    return rows
-
-
-def _mentor_360_executive_summary(rows):
-    scored = [r for r in rows if isinstance(r["overall_score"], (int, float))]
-    avg_score = round(sum(r["overall_score"] for r in scored) / len(scored), 1) if scored else "N/A"
-
-    by_classification = {"Excellent": 0, "Strong Performer": 0, "Needs Attention": 0, "At Risk": 0, "Critical": 0}
-    for r in rows:
-        if r["classification"] in by_classification:
-            by_classification[r["classification"]] += 1
-
-    return {
-        "total_mentors": len(rows),
-        "average_score": avg_score,
-        "excellent": by_classification["Excellent"],
-        "strong_performer": by_classification["Strong Performer"],
-        "needs_attention": by_classification["Needs Attention"],
-        "at_risk": by_classification["At Risk"],
-        "critical": by_classification["Critical"],
-    }
 
 
 @app.get("/mentor-360/config")
@@ -6536,7 +4397,7 @@ def webinars_payouts_list(mentor_name: Optional[str] = None, payment_status: Opt
 def webinars_dashboard(
     mentor_name: Optional[str] = None,
     category: Optional[str] = None,
-    status: Optional[str] = None,
+          status: Optional[str] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
 ):
@@ -7093,7 +4954,12 @@ async def import_session_attendance(session_id: int, file: UploadFile = File(...
 
     contents = await file.read()
     try:
-        df, meeting_summary = read_import_table(contents, file.filename)
+        if (file.filename or "").lower().endswith(".csv"):
+            raw_rows = list(csv.reader(io.StringIO(decode_csv_bytes(contents))))
+        else:
+            raw = pd.read_excel(io.BytesIO(contents), header=None, dtype=str)
+            raw_rows = [["" if pd.isna(c) else str(c) for c in row] for row in raw.values.tolist()]
+        result = parse_poll_report(raw_rows)
     except Exception:
         raise HTTPException(status_code=400, detail="Couldn't read this file. Upload Zoom's attendance report as CSV or Excel.")
 
@@ -7106,7 +4972,7 @@ async def import_session_attendance(session_id: int, file: UploadFile = File(...
     # The mentor shows up in Zoom's participant list as host — leave them out.
     mentor = None
     if session.mentor_name:
-        mentor = db.query(Mentor).filter(func.lower(func.trim(Mentor.name)) == session.mentor_name.strip().lower()).first()
+        mentor = db.query(Mentor).filter(Mentor.name == session.mentor_name).first()
     mentor_email = (mentor.email or "").strip().lower() if mentor else ""
     mentor_name = (session.mentor_name or "").strip().lower()
 
@@ -7129,7 +4995,7 @@ async def import_session_attendance(session_id: int, file: UploadFile = File(...
             "learner_email": email or None,
             "join_time": e["join_time"],
             "leave_time": e["leave_time"],
-            "duration_minutes": e["duration"] or None,
+            "attendance_duration": e["duration"] or None,
             "attendance_status": status,
         })
 

@@ -14,6 +14,10 @@ import {
   Upload,
   RefreshCw,
   ListFilter,
+  ThumbsUp,
+  ThumbsDown,
+  Meh,
+  Info,
 } from "lucide-react";
 import {
   ResponsiveContainer,

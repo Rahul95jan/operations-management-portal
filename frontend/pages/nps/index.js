@@ -9,7 +9,7 @@ import NPSScoreSelector from "../../components/nps/NPSScoreSelector";
 import BrandPanel from "../../components/nps/wizard/BrandPanel";
 import WhyItMatters from "../../components/nps/wizard/WhyItMatters";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portaloperations-management-portal-api.onrender.com";
 
 const emptyForm = {
   learner_name: "",

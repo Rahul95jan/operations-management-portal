@@ -20,6 +20,8 @@ import {
   Info,
   Sparkles,
   AlertTriangle,
+  ListFilter,
+  ArrowUpRight,
 } from "lucide-react";
 import {
   ResponsiveContainer,

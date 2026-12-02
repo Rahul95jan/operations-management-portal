@@ -1189,7 +1189,7 @@ export default function NPSAnalyticsPage() {
             /* overflow stays visible so the notifications dropdown isn't clipped;
                the decorative blob is clipped by .page-hero-bg instead. */
             position: relative; overflow: visible; border-radius: 18px; padding: 26px 32px; margin-bottom: 14px; z-index: 5;
-            background: linear-gradient(120deg, #0f172a  0%, #1e293b 60%, #0f172a 100%);
+            background: linear-gradient(120deg, #0f172a 0%, #1e293b 60%, #0f172a 100%);
             display: flex; align-items: center; justify-content: space-between; gap: 20px;
             box-shadow: 0 16px 32px -18px rgba(15, 23, 42, 0.55);
           }

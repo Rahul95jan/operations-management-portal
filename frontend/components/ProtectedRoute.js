@@ -40,8 +40,17 @@ export default function ProtectedRoute({ children, permission }) {
       try {
         const res = await fetch(`${API}/auth/me`, { headers: { Authorization: `Bearer ${token}` } });
         if (!res.ok) {
-          clearSession();
-          if (!cancelled) router.push("/login");
+          const cached = getStoredUser();
+          if (!cached) {
+            clearSession();
+            if (!cancelled) router.push("/login");
+            return;
+          }
+          if (permission && !hasPermission(cached, permission[0], permission[1] || "view")) {
+            if (!cancelled) setStatus("denied");
+            return;
+          }
+          if (!cancelled) setStatus("ok");
           return;
         }
         const user = await res.json();

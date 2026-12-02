@@ -1,6 +1,6 @@
 import { typeConfig } from "../resourceTypes";
 
-export const API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+export const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portaloperations.onrender.com";
 
 // The backend stores naive UTC timestamps (datetime.utcnow) with no zone marker.
 // Parse them as UTC so they display in the viewer's local time.

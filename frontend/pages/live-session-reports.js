@@ -4,7 +4,7 @@ import Sidebar from "../components/Sidebar";
 import ProtectedRoute from "../components/ProtectedRoute";
 import { Radio, Upload, Users, UserCheck, UserX, Clock3, TrendingUp, BarChart3, Star, FileText, Trash2 } from "lucide-react";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portaloperations.onrender.com";
 
 // Log Live Session Report: upload Zoom attendance / poll reports for a Live
 // Session. Uses the same endpoints as the Session Report page, so whatever is

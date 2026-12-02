@@ -47,7 +47,7 @@ import {
 
 ChartJS.register(CategoryScale, LinearScale, BarElement, LineElement, PointElement, ArcElement, BubbleController, Tooltip, Legend, Filler);
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portaloperations.onrender.com";
 
 const STATUS_STYLES = {
   Upcoming: { bg: "#e0e7ff", color: "#4338ca", dot: "#6366f1" },

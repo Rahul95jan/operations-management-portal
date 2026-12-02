@@ -5,7 +5,7 @@ import ProtectedRoute from "../../components/ProtectedRoute";
 import StatusBadge from "../../components/resources/StatusBadge";
 import { categoryConfig } from "../../components/resources/resourceCategories";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portaloperations.onrender.com";
 
 const EMPTY_FILTERS = { mentor_name: "", course_name: "" };
 // Rows carry the session's course; older sessions only have a batch link.

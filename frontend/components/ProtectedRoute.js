@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/router";
 import { getToken, getStoredUser, setStoredUser, hasPermission, clearSession } from "../lib/auth";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portal-api.onrender.com";
+const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portaloperations.onrender.com";
 
 function sectionLabel(section) {
   if (!section) return null;
@@ -40,17 +40,8 @@ export default function ProtectedRoute({ children, permission }) {
       try {
         const res = await fetch(`${API}/auth/me`, { headers: { Authorization: `Bearer ${token}` } });
         if (!res.ok) {
-          const cached = getStoredUser();
-          if (!cached) {
-            clearSession();
-            if (!cancelled) router.push("/login");
-            return;
-          }
-          if (permission && !hasPermission(cached, permission[0], permission[1] || "view")) {
-            if (!cancelled) setStatus("denied");
-            return;
-          }
-          if (!cancelled) setStatus("ok");
+          clearSession();
+          if (!cancelled) router.push("/login");
           return;
         }
         const user = await res.json();

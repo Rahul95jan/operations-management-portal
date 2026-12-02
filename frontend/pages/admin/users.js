@@ -6,7 +6,7 @@ import { usePhotoFallback } from "../../components/usePhotoFallback";
 import { getStoredUser } from "../../lib/auth";
 import { UserPlus, Shield, X, Check, AlertTriangle, Eye, Settings2, Pencil } from "lucide-react";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portaloperations.onrender.com";
 
 function initials(name) {
   if (!name) return "?";

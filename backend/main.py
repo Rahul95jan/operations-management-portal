@@ -203,6 +203,8 @@ else:
     allowed_origins = [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
+        "https://operations-management-portal.vercel.app",
+        "https://operations-management-portaloperations.onrender.com",
     ]
 
 app.add_middleware(
@@ -1204,8 +1206,7 @@ def create_mentor(mentor: MentorCreate, _user: User = Depends(require_permission
 
 
 @app.get("/mentors")
-def get_mentors(db: Session = Depends(get_db), _user: User = Depends(require_permission("mentors", "view"))):
-
+def get_mentors(db: Session = Depends(get_db)):
     mentors = db.query(Mentor).all()
 
     return mentors
@@ -1348,7 +1349,7 @@ def update_batch(batch_id: int, batch: BatchCreate, _user: User = Depends(requir
     }
 
 @app.get("/batches")
-def get_batches(db: Session = Depends(get_db), _user: User = Depends(require_permission("batches", "view"))):
+def get_batches(db: Session = Depends(get_db)):
 
     batches = db.query(Batch).all()
 

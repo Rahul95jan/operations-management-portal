@@ -1,4 +1,4 @@
-const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portal-api.onrender.com";
+const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portaloperations.onrender.com";
 const TOKEN_KEY = "authToken";
 const USER_KEY = "authUser";
 

@@ -14,12 +14,10 @@ import {
   Search,
   Upload,
   RefreshCw,
-  ListFilter,
   ThumbsUp,
   ThumbsDown,
   Meh,
   Info,
-  ArrowUpRight,
   Sparkles,
   AlertTriangle,
 } from "lucide-react";
@@ -43,7 +41,7 @@ import {
 } from "recharts";
 import { usePhotoFallback } from "../../components/usePhotoFallback";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portal-api.onrender.com";
+const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portaloperations.onrender.com";
 
 // ---- Frontend-only, clearly configurable thresholds (no backend logic touched) ----
 const HEALTH_THRESHOLDS = {
@@ -1196,7 +1194,7 @@ export default function NPSAnalyticsPage() {
           .page-hero {
             /* overflow stays visible so the notifications dropdown isn't clipped;
                the decorative blob is clipped by .page-hero-bg instead. */
-            position: relative; overflow: visible; border-radius: 18px; padding:   26px 32px; margin-bottom: 14px; z-index: 5;
+            position: relative; overflow: visible; border-radius: 18px; padding: 26px 32px; margin-bottom: 14px; z-index: 5;
             background: linear-gradient(120deg, #0f172a 0%, #1e293b 60%, #0f172a 100%);
             display: flex; align-items: center; justify-content: space-between; gap: 20px;
             box-shadow: 0 16px 32px -18px rgba(15, 23, 42, 0.55);

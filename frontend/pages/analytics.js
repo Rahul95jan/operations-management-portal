@@ -18,7 +18,7 @@ import { Line, Bar, Doughnut } from "react-chartjs-2";
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, BarElement, ArcElement, Tooltip, Legend, Filler);
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portaloperations.onrender.com";
 const EMPTY_FILTERS = { date_from: "", date_to: "", course_name: "", mentor_name: "", session_type: "" };
 
 function round1(n) {

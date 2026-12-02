@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/router";
 import { getToken, getStoredUser, setStoredUser, hasPermission, clearSession } from "../lib/auth";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portaloperations-management-portal-api.onrender.com";
+const API = process.env.NEXT_PUBLIC_API_URL || "https://operations-management-portal-api.onrender.com";
 
 function sectionLabel(section) {
   if (!section) return null;

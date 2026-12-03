@@ -218,15 +218,24 @@ export default function WebinarReports() {
   const [pollBreakdown, setPollBreakdown] = useState([]);
 
   const loadSessions = async () => {
-    const res = await fetch(`${API}/sessions`);
-    const data = await res.json();
-    setSessions(data.filter((s) => s.session_type === "Webinar Session"));
+    try {
+      const res = await fetch(`${API}/sessions`);
+      const data = await res.json();
+      const list = Array.isArray(data) ? data : [];
+      setSessions(list.filter((s) => s.session_type === "Webinar Session"));
+    } catch {
+      setSessions([]);
+    }
   };
 
   const loadReports = async () => {
-    const res = await fetch(`${API}/zoom-analytics`);
-    const data = await res.json();
-    setReports(data);
+    try {
+      const res = await fetch(`${API}/zoom-analytics`);
+      const data = await res.json();
+      setReports(Array.isArray(data) ? data : []);
+    } catch {
+      setReports([]);
+    }
   };
 
   const loadRegistrations = async (sessionId) => {

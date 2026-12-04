@@ -94,7 +94,10 @@ export default function NPSPage() {
   const validate = () => {
     if (!formData.learner_name.trim()) return "Please enter your full name.";
     if (!/^\S+@\S+\.\S+$/.test(formData.learner_email)) return "Please enter a valid email address.";
-    if (!/^[6-9]\d{9}$/.test(formData.mobile_number)) return "Please enter a valid 10-digit mobile number.";
+    const phoneDigits = (formData.mobile_number || "").replace(/\D/g, "");
+    if (phoneDigits.length < 7 || phoneDigits.length > 15) {
+      return "Please enter a valid phone number with your country code.";
+    }
     if (!formData.course_name || !formData.mentor_name) {
       return "Please select your course and mentor.";
     }

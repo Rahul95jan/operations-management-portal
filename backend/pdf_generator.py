@@ -19,6 +19,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.graphics.shapes import Drawing, Rect, String, Circle, Line
 from reportlab.graphics.charts.piecharts import Pie
 from reportlab.pdfbase.ttfonts import TTFont
+from xml.sax.saxutils import escape
 from duration_utils import format_duration, parse_duration_minutes
 
 # Helvetica (the default base-14 PDF font) has no glyph for the Rupee sign
@@ -679,12 +680,16 @@ def _footer(canvas_obj, doc_obj):
     canvas_obj.restoreState()
 
 
-def generate_nps_report(records, insights):
+def generate_nps_report(records, insights, filename=None):
 
-    if not os.path.exists("pdfs"):
-        os.makedirs("pdfs")
-
-    filename = "pdfs/nps_report.pdf"
+    if filename is None:
+        if not os.path.exists("pdfs"):
+            os.makedirs("pdfs")
+        filename = "pdfs/nps_report.pdf"
+    else:
+        parent = os.path.dirname(filename)
+        if parent and not os.path.exists(parent):
+            os.makedirs(parent, exist_ok=True)
 
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
     LOGO_PATH = os.path.join(BASE_DIR, "assets", "logo.png")
@@ -887,7 +892,7 @@ def generate_nps_report(records, insights):
     elements.append(Paragraph("<font color='#f59e0b'>&#9679;</font>&nbsp;&nbsp;Business Recommendations", section_style))
 
     for rec in insights["recommendations"]:
-        elements.append(Paragraph(f"&bull;&nbsp; <b>{rec['title']}.</b> {rec['text']}", bullet_style))
+        elements.append(Paragraph(f"&bull;&nbsp; <b>{escape(rec['title'])}.</b> {escape(rec['text'])}", bullet_style))
 
     # ---- Full response table ----
     elements.append(Paragraph("<font color='#f59e0b'>&#9679;</font>&nbsp;&nbsp;All Responses", section_style))

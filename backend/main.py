@@ -4,10 +4,12 @@ import re
 import csv
 import math
 import uuid
+import tempfile
 import pandas as pd
 from datetime import datetime, timedelta
 from dateutil import parser as date_parser
 from fastapi.responses import FileResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 
 from fastapi import FastAPI, Depends, Form, File, UploadFile, HTTPException
 from typing import Optional, Union
@@ -2747,6 +2749,13 @@ def nps_insights(course_name: str = None, batch_name: str = None, mentor_name: s
         db.close()
 
 
+def _remove_file_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 @app.get("/export-nps")
 def export_nps(course_name: str = None, batch_name: str = None, mentor_name: str = None):
 
@@ -2775,13 +2784,17 @@ def export_nps(course_name: str = None, batch_name: str = None, mentor_name: str
 
         df = pd.DataFrame(data)
 
-        file_name = "nps_responses.xlsx"
+        # Unique per-request file: a fixed name would let two exports overwrite
+        # each other mid-stream and occasionally surface as a server error.
+        fd, file_name = tempfile.mkstemp(prefix="nps_responses_", suffix=".xlsx")
+        os.close(fd)
         df.to_excel(file_name, index=False)
 
         return FileResponse(
             file_name,
-            filename=file_name,
+            filename="nps_responses.xlsx",
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            background=BackgroundTask(_remove_file_quietly, file_name),
         )
 
     finally:
@@ -2797,12 +2810,19 @@ def export_nps_report(course_name: str = None, batch_name: str = None, mentor_na
         records = _filtered_nps_query(db, course_name, batch_name, mentor_name).all()
         insights = compute_nps_insights(records)
 
-        pdf_path = generate_nps_report(records, insights)
+        fd, pdf_path = tempfile.mkstemp(prefix="nps_report_", suffix=".pdf")
+        os.close(fd)
+        try:
+            generate_nps_report(records, insights, pdf_path)
+        except Exception:
+            _remove_file_quietly(pdf_path)
+            raise
 
         return FileResponse(
             path=pdf_path,
             filename="NPS_Analytics_Report.pdf",
             media_type="application/pdf",
+            background=BackgroundTask(_remove_file_quietly, pdf_path),
         )
 
     finally:

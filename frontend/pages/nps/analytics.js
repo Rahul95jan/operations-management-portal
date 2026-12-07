@@ -1240,6 +1240,31 @@ export default function NPSAnalyticsPage() {
           .btn-apply:disabled { opacity: 0.5; cursor: not-allowed; }
           .btn-reset:hover { background: #e2e8f0; }
           .export-wrap { position: relative; margin-left: auto; }
+          .export-menu {
+            position: fixed;
+            z-index: 60;
+            min-width: 210px;
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 10px;
+            box-shadow: 0 16px 30px -14px rgba(15, 23, 42, 0.35);
+            padding: 6px;
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+          }
+          .export-item {
+            display: block;
+            padding: 9px 12px;
+            border-radius: 7px;
+            font-size: 12.5px;
+            font-weight: 700;
+            color: #1e293b;
+            text-decoration: none;
+            white-space: nowrap;
+            transition: background 0.12s ease, color 0.12s ease;
+          }
+          .export-item:hover { background: #f1f5f9; color: #b45309; }
           .btn-import { display: inline-flex; align-items: center; gap: 6px; background: #eff6ff; border: 1px solid #bfdbfe; color: #1d4ed8; border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: 800; }
           .btn-import input { display: none; }
           .btn-import:hover { background: #dbeafe; }

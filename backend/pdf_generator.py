@@ -720,6 +720,11 @@ def generate_nps_report(records, insights, filename=None, filter_desc=None):
     bullet_style = ParagraphStyle(
         "Bullet", parent=body_style, leftIndent=12, bulletIndent=0, spaceAfter=6,
     )
+    # Table body cells: must be Paragraphs (not raw strings) so long learner /
+    # course / mentor names wrap inside their column instead of spilling over.
+    table_cell_style = ParagraphStyle(
+        "NpsTableCell", parent=body_style, fontSize=8.5, leading=10.5, textColor=SLATE,
+    )
     kpi_label_style = ParagraphStyle(
         "KpiLabel", parent=styles["Normal"], textColor=colors.HexColor("#94a3b8"), fontSize=7.5,
         fontName="Helvetica-Bold", alignment=1, leading=10,
@@ -839,7 +844,7 @@ def generate_nps_report(records, insights, filename=None, filter_desc=None):
             return
 
         data = [["Name", "Responses", "NPS Score", "Avg Rating"]] + [
-            [r["name"], str(r["responses"]), str(r["nps_score"]), f"{r['avg_rating']:.2f}"]
+            [Paragraph(escape(str(r["name"])), table_cell_style), str(r["responses"]), str(r["nps_score"]), f"{r['avg_rating']:.2f}"]
             for r in rows[:5]
         ]
         table = Table(data, colWidths=[70 * mm, 36 * mm, 36 * mm, 36 * mm])
@@ -921,12 +926,16 @@ def generate_nps_report(records, insights, filename=None, filter_desc=None):
 
         segments.append(segment)
         table_rows.append([
-            r.learner_name, r.course_name, r.mentor_name, str(score), segment,
+            Paragraph(escape(r.learner_name or ""), table_cell_style),
+            Paragraph(escape(r.course_name or ""), table_cell_style),
+            Paragraph(escape(r.mentor_name or ""), table_cell_style),
+            str(score),
+            segment,
         ])
 
     response_table = Table(
         table_rows,
-        colWidths=[44 * mm, 48 * mm, 44 * mm, 16 * mm, 26 * mm],
+        colWidths=[46 * mm, 58 * mm, 40 * mm, 14 * mm, 20 * mm],
         repeatRows=1,
     )
 
@@ -943,10 +952,10 @@ def generate_nps_report(records, insights, filename=None, filter_desc=None):
     ]
 
     for i, (r, segment) in enumerate(zip(records, segments), start=1):
-        row_styles.append(("TEXTCOLOR", (5, i), (5, i), _segment_color(r.nps_score)))
-        row_styles.append(("FONTNAME", (5, i), (5, i), "Helvetica-Bold"))
-        row_styles.append(("BACKGROUND", (5, i), (5, i), _SEGMENT_BG[segment]))
-        row_styles.append(("ALIGN", (5, i), (5, i), "CENTER"))
+        row_styles.append(("TEXTCOLOR", (4, i), (4, i), _segment_color(r.nps_score)))
+        row_styles.append(("FONTNAME", (4, i), (4, i), "Helvetica-Bold"))
+        row_styles.append(("BACKGROUND", (4, i), (4, i), _SEGMENT_BG[segment]))
+        row_styles.append(("ALIGN", (4, i), (4, i), "CENTER"))
 
     response_table.setStyle(TableStyle(row_styles))
     elements.append(response_table)

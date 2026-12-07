@@ -2810,10 +2810,19 @@ def export_nps_report(course_name: str = None, batch_name: str = None, mentor_na
         records = _filtered_nps_query(db, course_name, batch_name, mentor_name).all()
         insights = compute_nps_insights(records)
 
+        scope_parts = []
+        if course_name:
+            scope_parts.append(f"Course: {course_name}")
+        if batch_name:
+            scope_parts.append(f"Batch: {batch_name}")
+        if mentor_name:
+            scope_parts.append(f"Mentor: {mentor_name}")
+        filter_desc = "  ·  ".join(scope_parts) if scope_parts else "All Courses  ·  All Mentors"
+
         fd, pdf_path = tempfile.mkstemp(prefix="nps_report_", suffix=".pdf")
         os.close(fd)
         try:
-            generate_nps_report(records, insights, pdf_path)
+            generate_nps_report(records, insights, pdf_path, filter_desc=filter_desc)
         except Exception:
             _remove_file_quietly(pdf_path)
             raise

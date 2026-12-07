@@ -680,7 +680,7 @@ def _footer(canvas_obj, doc_obj):
     canvas_obj.restoreState()
 
 
-def generate_nps_report(records, insights, filename=None):
+def generate_nps_report(records, insights, filename=None, filter_desc=None):
 
     if filename is None:
         if not os.path.exists("pdfs"):
@@ -764,6 +764,15 @@ def generate_nps_report(records, insights, filename=None):
     ]))
     elements.append(header)
     elements.append(HRFlowable(width="100%", thickness=3, color=GOLD_LIGHT, spaceBefore=0, spaceAfter=18))
+
+    # Tell the reader exactly what this report covers (course / batch / mentor),
+    # so an exported per-course PDF is self-identifying.
+    if filter_desc:
+        scope_style = ParagraphStyle(
+            "NpsReportScope", parent=body_style, textColor=NAVY, fontSize=10.5, leading=14,
+        )
+        elements.append(Paragraph(f"<font color='#64748b'>Report scope:</font> <b>{escape(filter_desc)}</b>", scope_style))
+        elements.append(Spacer(1, 6))
 
     overall = insights["overall"]
 

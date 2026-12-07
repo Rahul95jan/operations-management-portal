@@ -4955,12 +4955,7 @@ async def import_session_attendance(session_id: int, file: UploadFile = File(...
 
     contents = await file.read()
     try:
-        if (file.filename or "").lower().endswith(".csv"):
-            raw_rows = list(csv.reader(io.StringIO(decode_csv_bytes(contents))))
-        else:
-            raw = pd.read_excel(io.BytesIO(contents), header=None, dtype=str)
-            raw_rows = [["" if pd.isna(c) else str(c) for c in row] for row in raw.values.tolist()]
-        result = parse_poll_report(raw_rows)
+        df, meeting_summary = read_import_table(contents, file.filename)
     except Exception:
         raise HTTPException(status_code=400, detail="Couldn't read this file. Upload Zoom's attendance report as CSV or Excel.")
 
@@ -4973,7 +4968,7 @@ async def import_session_attendance(session_id: int, file: UploadFile = File(...
     # The mentor shows up in Zoom's participant list as host — leave them out.
     mentor = None
     if session.mentor_name:
-        mentor = db.query(Mentor).filter(Mentor.name == session.mentor_name).first()
+        mentor = db.query(Mentor).filter(func.lower(func.trim(Mentor.name)) == session.mentor_name.strip().lower()).first()
     mentor_email = (mentor.email or "").strip().lower() if mentor else ""
     mentor_name = (session.mentor_name or "").strip().lower()
 
@@ -4981,7 +4976,8 @@ async def import_session_attendance(session_id: int, file: UploadFile = File(...
 
     entries, host_rows = [], 0
     for key, e in aggregated.items():
-        email = "" if key.startswith("name:") else key
+        is_name_key = key.startswith("name:")
+        email = "" if is_name_key else key
         if (mentor_email and email.strip().lower() == mentor_email) or (mentor_name and (e["name"] or "").strip().lower() == mentor_name):
             host_rows += 1
             continue
@@ -4992,11 +4988,11 @@ async def import_session_attendance(session_id: int, file: UploadFile = File(...
             late = bool(start_dt and join_dt and (join_dt - start_dt).total_seconds() > LATE_GRACE_MINUTES * 60)
             status = "Late" if late else "Present"
         entries.append({
-            "learner_name": e["name"] or email.split("@")[0],
+            "learner_name": e["name"] or (email.split("@")[0] if email else "Guest"),
             "learner_email": email or None,
             "join_time": e["join_time"],
             "leave_time": e["leave_time"],
-            "attendance_duration": e["duration"] or None,
+            "duration_minutes": e["duration"] or None,
             "attendance_status": status,
         })
 
@@ -5019,7 +5015,7 @@ async def import_session_attendance(session_id: int, file: UploadFile = File(...
 
     totals = session_reports.replace_attendance(db, session_id, entries, expected)
 
-    message = f"{totals['attended']} unique joiner(s) from {len(df)} Zoom row(s); attendance {totals['attended']} of {totals['total']}"
+    message = f"Imported {len(entries)} learner(s): {totals['attended']} attended out of {totals['total']}"
     if expected_source and totals["total"] > len(entries):
         message += f" (total from {expected_source})"
     message += "."
